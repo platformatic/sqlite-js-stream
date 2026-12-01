@@ -212,6 +212,22 @@ test(
   },
 );
 
+test('writeLtxFiles writes the files of a replica which come before one which is left out', { skip }, async (t) => {
+  const { client } = setup(t);
+  const a = client(makePrefix());
+
+  const results = await PgReplicaClient.writeLtxFiles([
+    { client: a, level: 0, minTXID: 1n, maxTXID: 1n, body: makeBody(1n, 10) },
+    { client: a, level: 0, minTXID: 2n, maxTXID: 2n, body: new Uint8Array(3) },
+    { client: a, level: 0, minTXID: 3n, maxTXID: 3n, body: makeBody(3n, 10) },
+  ]);
+
+  assert.equal(results[0].error, undefined);
+  assert.match(String(results[1].error), /too short/);
+  assert.match(String(results[2].error), /earlier file/);
+  assert.deepEqual(await txIDs(a), [1n]);
+});
+
 test('writeLtxFiles writes nothing when a file exists already', { skip }, async (t) => {
   const { client } = setup(t);
   const a = client(makePrefix());

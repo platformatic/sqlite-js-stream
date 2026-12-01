@@ -622,7 +622,7 @@ export class PgReplicaClient implements ReplicaClient {
 
     const results: (PgWriteLtxFileResult | null)[] = files.map(() => null);
     const timestamps: number[] = [];
-    // The replicas which had a file left out: their later files are left out too.
+    // The replicas which had a file too short to be one: their later files are left out too, and only those.
     const broken = new Set<string>();
     for (let i = 0; i < files.length; i++) {
       const { client, body } = files[i];
@@ -656,21 +656,24 @@ export class PgReplicaClient implements ReplicaClient {
           for (const row of rows) stored.set(row.prefix, BigInt(row.generation));
         }
 
+        // The replicas which had a file left out for its generation: their later files are left out too.
+        const fencedOut = new Set<string>();
         const chunks: { prefix: string; level: number; min_txid: string; max_txid: string; seq: number; data: Uint8Array }[] = [];
         const metadata: BatchFileRow[] = [];
 
         for (let i = 0; i < files.length; i++) {
           if (results[i] !== null) continue;
           const { client, level, minTXID, maxTXID, body } = files[i];
-          // An earlier file of the replica was left out, by this loop: this one would leave a hole after it.
-          if (broken.has(client.prefix)) {
+          // An earlier file of the replica was left out for its generation: this one would leave a hole after it.
+          // The files which come before one which is too short are not concerned: they are written.
+          if (fencedOut.has(client.prefix)) {
             results[i] = { error: new InvalidArgumentError('write ltx file: an earlier file of the replica was not written') };
             continue;
           }
           const registered = stored.get(client.prefix);
           if (client.generation !== null && registered !== undefined && registered > client.generation) {
             results[i] = { error: new ErrGenerationSuperseded(registered) };
-            broken.add(client.prefix);
+            fencedOut.add(client.prefix);
             continue;
           }
 
