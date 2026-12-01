@@ -5,6 +5,7 @@ import { join } from 'node:path';
 
 import { Decoder } from '../../src/index.ts';
 import { LocalDatabase } from '../../src/db.ts';
+import { PartialWAL, WALReader } from '../../src/wal/index.ts';
 import { createWALDB } from '../helpers/make-db.ts';
 
 /** The header of a local level-0 file, and the number of its pages. */
@@ -169,3 +170,83 @@ test('a sync with nothing to write keeps the position, and the next write follow
   assert.equal((await db.sync())?.minTXID, 2n);
   assert.ok((await describe(db, 2n)).pages <= 2);
 });
+
+test('two instances on the same database never write the same TXID', async (t) => {
+  const tdb = createWALDB(['a']);
+  const a = await LocalDatabase.open(tdb.path);
+  const b = await LocalDatabase.open(tdb.path);
+  t.after(() => a.close());
+  t.after(() => b.close());
+  t.after(() => tdb.close());
+
+  assert.equal((await a.sync())?.minTXID, 1n);
+  tdb.db.exec("INSERT INTO t (name) VALUES ('b')");
+  assert.equal((await b.sync())?.minTXID, 2n);
+  const second = await readFile(b.ltxPath(0, 2n, 2n));
+
+  // The first instance still has TXID 1 as the newest: it must not write over the file of the second
+  tdb.db.exec("INSERT INTO t (name) VALUES ('c')");
+  assert.equal((await a.sync())?.minTXID, 3n);
+  assert.deepEqual(await readFile(a.ltxPath(0, 2n, 2n)), second);
+  assert.equal(await a.pos(), 3n);
+
+  // And each file starts where the one before it ended in the WAL, whoever wrote it
+  const two = await describe(a, 2n);
+  const three = await describe(a, 3n);
+  assert.equal(three.header.walOffset, two.header.walOffset + two.header.walSize);
+  assert.ok(three.pages <= 2);
+
+  tdb.db.exec("INSERT INTO t (name) VALUES ('d')");
+  assert.equal((await b.sync())?.minTXID, 4n);
+});
+
+test('a sync which resumes holds the frames it reads, not a buffer of the size of the WAL', async (t) => {
+  const tdb = createWALDB(['a']);
+  const db = await LocalDatabase.open(tdb.path);
+  t.after(() => db.close());
+  t.after(() => tdb.close());
+
+  // A WAL of some megabytes, which the first sync reads whole
+  const insert = tdb.db.prepare('INSERT INTO t (name) VALUES (?)');
+  for (let i = 0; i < 400; i++) insert.run('x'.repeat(8000));
+  await db.sync();
+
+  // Whatever array a resuming sync allocates stays far below the size of the WAL
+  const wal = (await readFile(tdb.walPath)).length;
+  assert.ok(wal > 3 * 1024 * 1024, `the WAL is ${wal} bytes`);
+  const allocated: number[] = [];
+  const Original = globalThis.Uint8Array;
+  // Counts the arrays made with a length: those are the buffers which are allocated
+  globalThis.Uint8Array = new Proxy(Original, {
+    construct(target, args, newTarget) {
+      if (typeof args[0] === 'number') allocated.push(args[0]);
+      return Reflect.construct(target, args, newTarget);
+    },
+  });
+  try {
+    tdb.db.exec("INSERT INTO t (name) VALUES ('one more')");
+    assert.equal((await db.sync())?.minTXID, 2n);
+  } finally {
+    globalThis.Uint8Array = Original;
+  }
+
+  const largest = Math.max(...allocated);
+  // Its other buffers, e.g. the one it writes the file through, are of a fixed size
+  assert.ok(largest < 1024 * 1024, `a resuming sync allocated ${largest} bytes at once, for a WAL of ${wal}`);
+  assert.ok((await describe(db, 2n)).pages <= 2);
+});
+
+test('a partial WAL gives its header and its tail by their offsets, and nothing in between', () => {
+  const header = Uint8Array.from({ length: 32 }, (_, i) => i);
+  const tail = Uint8Array.from({ length: 10 }, (_, i) => 100 + i);
+  const wal = new PartialWAL(1010, header, 1000, tail);
+
+  assert.equal(wal.length, 1010);
+  assert.deepEqual([...wal.subarray(0, 4)], [0, 1, 2, 3]);
+  assert.deepEqual([...wal.subarray(1000, 1003)], [100, 101, 102]);
+  assert.deepEqual([...wal.subarray(1008, 1010)], [108, 109]);
+  assert.throws(() => wal.subarray(32, 64), /were not read/);
+  assert.throws(() => wal.subarray(990, 1004), /were not read/);
+  assert.throws(() => new WALReader(new PartialWAL(1010, new Uint8Array(32), 1000, tail)));
+});
+

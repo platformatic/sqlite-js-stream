@@ -13,7 +13,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
-import { open, readFile, readdir, rename, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
+import { access, link, open, readFile, readdir, rename, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import { endianness } from 'node:os';
 import nodePath from 'node:path';
 
@@ -35,7 +35,9 @@ import {
   WALHeaderSize,
   WALMagicBE,
   WALMagicLE,
+  PartialWAL,
   WALReader,
+  type WALBytes,
   WALEOFError,
   WALVersion,
   walChecksum,
@@ -591,8 +593,25 @@ export class LocalDatabase {
     return r.page_count;
   }
 
-  /** Sync builds a level-0 LTX file and writes it to the local cache. */
+  /**
+   * Sync builds a level-0 LTX file and writes it to the local cache.
+   *
+   * The file is never written over one which is there. Another instance on
+   * the same database, i.e. another `Replica` of the same path, may have
+   * published the next TXID since this one last read its position, which it
+   * keeps in memory: the sync then reads the local files again and writes the
+   * TXID which follows them.
+   */
   async sync(): Promise<FileInfo | null> {
+    const first = await this.syncOnce();
+    if (first !== 'taken') return first;
+    const second = await this.syncOnce();
+    if (second !== 'taken') return second;
+    throw new DatabaseError('sync: the local LTX files are written by another instance at the same time');
+  }
+
+  /** One attempt of a sync: `taken` when the TXID it was to write is there already. */
+  private async syncOnce(): Promise<FileInfo | null | 'taken'> {
     await this.assertComplete();
     // The newest local file and the TXID of the last restore give the position
     // of the sync and where it resumes from: they are what the last sync of
@@ -622,12 +641,12 @@ export class LocalDatabase {
 
       // A sync which resumes needs the header of the WAL, the frame before the
       // point it resumes from, to check that the WAL is still the same one, and
-      // the frames after it: only those are read, at their place in a buffer of
-      // the size of the WAL. Reading it whole would cost more with every write
-      // until the WAL is checkpointed. Whenever the sync cannot resume, the WAL
-      // is read whole, as before.
+      // the frames after it: only those are read, and only those are held in
+      // memory. Reading the WAL whole would cost more with every write until it
+      // is checkpointed. Whenever the sync cannot resume, the WAL is read
+      // whole, as before.
       const resumeFrom = prev === null ? 0 : prev.walOffset + prev.walSize;
-      let walBuf =
+      let walBuf: WALBytes =
         resumeFrom > WALHeaderSize
           ? await this.readWalFrom(resumeFrom - (WALFrameHeaderSize + pageSize))
           : await this.readWalOrEmpty();
@@ -737,7 +756,12 @@ export class LocalDatabase {
       await sink.flush();
       await fh.close();
 
-      await rename(tmp, filename);
+      if (!(await publish(tmp, filename))) {
+        // The TXID is taken: what this instance knew of the local files is out of date.
+        await rm(tmp, { force: true }).catch(() => {});
+        this.last = null;
+        return 'taken';
+      }
 
       // The file is published: it is the newest one, and its header is where the next sync resumes.
       this.last = {
@@ -770,7 +794,7 @@ export class LocalDatabase {
     commit: number,
     lockPg: number,
     pageMap: Map<number, number>,
-    walBuf: Uint8Array,
+    walBuf: WALBytes,
     dbHandle: FileHandle,
   ): Promise<void> {
     for (let pgno = 1; pgno <= commit; pgno++) {
@@ -787,7 +811,7 @@ export class LocalDatabase {
     prevCommit: number,
     lockPg: number,
     pageMap: Map<number, number>,
-    walBuf: Uint8Array,
+    walBuf: WALBytes,
     dbHandle: FileHandle,
   ): Promise<void> {
     // Sorted page numbers present in the WAL change-set.
@@ -945,7 +969,7 @@ export class LocalDatabase {
     pgno: number,
     pageSize: number,
     pageMap: Map<number, number>,
-    walBuf: Uint8Array,
+    walBuf: WALBytes,
     dbHandle: FileHandle,
   ): Promise<Uint8Array> {
     const off = pageMap.get(pgno);
@@ -960,12 +984,12 @@ export class LocalDatabase {
 
   /** Reads the WAL file bytes, returning empty if it does not exist. */
   /**
-   * Reads the header of the WAL and its bytes from `start` on, into a buffer of
-   * the size of the WAL: the bytes in between are left as zeros, and must not
-   * be read. Returns the whole WAL when `start` is within its header, and an
-   * empty buffer when there is no WAL.
+   * Reads the header of the WAL and its bytes from `start` on: what a sync
+   * which resumes there needs, without the bytes in between, and without a
+   * buffer of the size of the WAL. Returns the whole WAL when `start` is
+   * within its header, and an empty one when there is no WAL.
    */
-  private async readWalFrom(start: number): Promise<Uint8Array> {
+  private async readWalFrom(start: number): Promise<WALBytes> {
     if (start <= WALHeaderSize) return this.readWalOrEmpty();
     let fh: FileHandle;
     try {
@@ -975,19 +999,18 @@ export class LocalDatabase {
     }
     try {
       const size = (await fh.stat()).size;
-      const buf = new Uint8Array(size);
-      if (size === 0) return buf;
-      await fh.read(buf, 0, Math.min(WALHeaderSize, size), 0);
-      // Shorter than the point to resume from: the WAL was reset, and the caller reads it whole.
-      if (start < size) {
-        let read = start;
-        while (read < size) {
-          const { bytesRead } = await fh.read(buf, read, size - read, read);
-          if (bytesRead === 0) break;
-          read += bytesRead;
-        }
+      const header = new Uint8Array(Math.min(WALHeaderSize, size));
+      if (header.length > 0) await fh.read(header, 0, header.length, 0);
+      // A WAL shorter than the point to resume from was reset: its tail is empty, and the caller reads it whole.
+      const tail = new Uint8Array(Math.max(0, size - start));
+      let read = 0;
+      while (read < tail.length) {
+        const { bytesRead } = await fh.read(tail, read, tail.length - read, start + read);
+        if (bytesRead === 0) break;
+        read += bytesRead;
       }
-      return buf;
+      // The WAL may have grown since its size was read, never shrunk without being reset: what was read is its length.
+      return new PartialWAL(start + read < size ? start + read : size, header, start, tail.subarray(0, read));
     } catch {
       return new Uint8Array(0);
     } finally {
@@ -1064,8 +1087,33 @@ export class LocalDatabase {
   }
 }
 
+/**
+ * Moves a file which was just written to its name, unless a file is there
+ * already: returns whether it was moved. A hard link fails when the name is
+ * taken, where a rename would write over it; on a file system without hard
+ * links, the name is looked for first.
+ */
+async function publish(tmp: string, filename: string): Promise<boolean> {
+  try {
+    await link(tmp, filename);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST') return false;
+    if (code !== 'EPERM' && code !== 'ENOSYS' && code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'EXDEV') throw err;
+    try {
+      await access(filename);
+      return false;
+    } catch {
+      await rename(tmp, filename);
+      return true;
+    }
+  }
+  await rm(tmp, { force: true });
+  return true;
+}
+
 /** Creates a WALReader positioned at `offset`, or null if it cannot resume. */
-function makeResumeReader(walBuf: Uint8Array, offset: number, salt1: number, salt2: number): WALReader | null {
+function makeResumeReader(walBuf: WALBytes, offset: number, salt1: number, salt2: number): WALReader | null {
   if (walBuf.length === 0) return null;
   if (offset <= WALHeaderSize) {
     // Starting fresh (or before any frames): read from the header.
@@ -1092,7 +1140,7 @@ function makeResumeReader(walBuf: Uint8Array, offset: number, salt1: number, sal
  * null if the WAL is not the one that directly followed it (salt-1 is
  * incremented by one on every restart).
  */
-function makeNextReader(walBuf: Uint8Array, nextSalt1: number): WALReader | null {
+function makeNextReader(walBuf: WALBytes, nextSalt1: number): WALReader | null {
   try {
     const r = new WALReader(walBuf);
     return r.salt1() === nextSalt1 ? r : null;

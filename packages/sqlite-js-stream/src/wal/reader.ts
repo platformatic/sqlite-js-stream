@@ -40,9 +40,45 @@ export interface WALPageMap {
   limited: boolean;
 }
 
-/** WALReader reads and validates frames from an in-memory WAL byte buffer. */
+/**
+ * The bytes of a WAL, as a reader takes them: their number, and a range of
+ * them by its offsets in the WAL. A `Uint8Array` of the whole WAL is one.
+ */
+export interface WALBytes {
+  readonly length: number;
+  subarray(start: number, end: number): Uint8Array;
+}
+
+/**
+ * A WAL of which only the header and the bytes from `tailStart` on are held:
+ * what a reader which resumes at an offset reads. Its length is the one of the
+ * WAL, and its bytes keep their offsets, so a reader is none the wiser; the
+ * bytes in between were not read, and asking for them throws. It holds the
+ * bytes it was given, not a buffer of the size of the WAL.
+ */
+export class PartialWAL implements WALBytes {
+  readonly length: number;
+  private readonly header: Uint8Array;
+  private readonly tailStart: number;
+  private readonly tail: Uint8Array;
+
+  constructor(length: number, header: Uint8Array, tailStart: number, tail: Uint8Array) {
+    this.length = length;
+    this.header = header;
+    this.tailStart = tailStart;
+    this.tail = tail;
+  }
+
+  subarray(start: number, end: number): Uint8Array {
+    if (end <= this.header.length) return this.header.subarray(start, end);
+    if (start >= this.tailStart) return this.tail.subarray(start - this.tailStart, end - this.tailStart);
+    throw new WALFormatError(`wal bytes ${start} to ${end} were not read: only its header and its bytes from ${this.tailStart}`);
+  }
+}
+
+/** WALReader reads and validates frames from the bytes of a WAL held in memory. */
 export class WALReader {
-  private data: Uint8Array;
+  private data: WALBytes;
   private bo!: ByteOrder;
   private pageSizeVal = 0;
   private seqVal = 0;
@@ -52,13 +88,13 @@ export class WALReader {
   private chksum2 = 0;
   private frameN = 0;
 
-  constructor(data: Uint8Array) {
+  constructor(data: WALBytes) {
     this.data = data;
     this.readHeader();
   }
 
   /** Creates a reader positioned at `offset`, loading salts from the caller. */
-  static withOffset(data: Uint8Array, offset: number, salt1: number, salt2: number): WALReader {
+  static withOffset(data: WALBytes, offset: number, salt1: number, salt2: number): WALReader {
     if (offset <= WALHeaderSize) {
       throw new WALFormatError(
         `offset (${offset}) must be greater than the wal header size (${WALHeaderSize})`,
