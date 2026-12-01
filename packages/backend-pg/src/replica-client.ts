@@ -585,7 +585,8 @@ export class PgReplicaClient implements ReplicaClient {
    * generation rows of the replicas are locked (`FOR SHARE`) first, and the
    * files of a replica whose registered generation is above the one of its
    * client are left out, with {@link ErrGenerationSuperseded} as their result.
-   * A file too short to hold a header is left out too. **A file which is left
+   * A file too short to hold a header, or whose header is not one, is left
+   * out too. **A file which is left
    * out takes every later file of its replica with it**, whichever client
    * they come from: a replica never gets a file whose predecessor in the call
    * was not written, which would leave a hole in its history. The files of
@@ -594,10 +595,11 @@ export class PgReplicaClient implements ReplicaClient {
    * Returns one result for each file, in order: its `info`, or the `error`
    * which left it out.
    *
-   * Any other failure rejects the whole call with {@link PgWriteLtxFilesError}.
-   * When a statement failed, e.g. for a file which exists already, its
-   * `outcome` is `rolled-back`: nothing was written, write the files one by
-   * one. When the failure came with the commit, the `outcome` is `unknown`:
+   * Any other failure rejects the whole call with {@link PgWriteLtxFilesError},
+   * and with nothing else, but for clients which do not share their tables,
+   * which is a mistake of the caller. When the tables could not be created or
+   * a statement failed, e.g. for a file which exists already, its `outcome` is
+   * `rolled-back`: nothing was written, write the files one by one. When the failure came with the commit, the `outcome` is `unknown`:
    * the call does not look for the files, since a commit whose answer was lost
    * can still become visible after such a look, and a file found with the
    * same size would not prove that it is this one.
@@ -618,7 +620,12 @@ export class PgReplicaClient implements ReplicaClient {
         );
       }
     }
-    await first.init();
+    // Nothing is written yet: a failure to create the tables is one of a call which wrote nothing.
+    try {
+      await first.init();
+    } catch (err) {
+      throw new PgWriteLtxFilesError('rolled-back', err);
+    }
 
     const results: (PgWriteLtxFileResult | null)[] = files.map(() => null);
     const timestamps: number[] = [];
@@ -634,7 +641,14 @@ export class PgReplicaClient implements ReplicaClient {
         broken.add(client.prefix);
         timestamps.push(0);
       } else {
-        timestamps.push(Number(unmarshalHeader(body.subarray(0, HeaderSize)).timestamp));
+        // A header which is not one leaves its file out, as a file too short to hold one.
+        try {
+          timestamps.push(Number(unmarshalHeader(body.subarray(0, HeaderSize)).timestamp));
+        } catch (err) {
+          results[i] = { error: err instanceof Error ? err : new Error(String(err)) };
+          broken.add(client.prefix);
+          timestamps.push(0);
+        }
       }
     }
 

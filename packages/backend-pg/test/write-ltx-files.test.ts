@@ -228,6 +228,40 @@ test('writeLtxFiles writes the files of a replica which come before one which is
   assert.deepEqual(await txIDs(a), [1n]);
 });
 
+test('writeLtxFiles leaves out a file whose header is not one', { skip }, async (t) => {
+  const { client } = setup(t);
+  const a = client(makePrefix());
+  const b = client(makePrefix());
+  // Long enough for a header, which it does not start with
+  const garbage = new Uint8Array(200).fill(7);
+
+  const results = await PgReplicaClient.writeLtxFiles([
+    { client: a, level: 0, minTXID: 1n, maxTXID: 1n, body: garbage },
+    { client: b, level: 0, minTXID: 1n, maxTXID: 1n, body: makeBody(1n, 10) },
+    { client: a, level: 0, minTXID: 2n, maxTXID: 2n, body: makeBody(2n, 10) },
+  ]);
+
+  assert.ok(results[0].error instanceof Error);
+  assert.equal(results[1].error, undefined);
+  assert.match(String(results[2].error), /earlier file/);
+  assert.deepEqual(await txIDs(a), []);
+  assert.deepEqual(await txIDs(b), [1n]);
+});
+
+test('writeLtxFiles tells that nothing was written when the tables cannot be created', { skip }, async (t) => {
+  const { client } = setup(t);
+  await client(makePrefix()).init();
+  // A connection which is closed before the client creates its tables
+  const closed = connectForTest(t);
+  await closed.end({ timeout: 1 });
+  const a = new PgReplicaClient({ sql: closed, prefix: makePrefix(), tablePrefix });
+
+  await assert.rejects(
+    PgReplicaClient.writeLtxFiles([{ client: a, level: 0, minTXID: 1n, maxTXID: 1n, body: makeBody(1n, 10) }]),
+    (err: unknown) => err instanceof PgWriteLtxFilesError && err.outcome === 'rolled-back',
+  );
+});
+
 test('writeLtxFiles writes nothing when a file exists already', { skip }, async (t) => {
   const { client } = setup(t);
   const a = client(makePrefix());
