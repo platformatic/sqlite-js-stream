@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, rm, symlink } from 'node:fs/promises';
-import { join } from 'node:path';
+import { copyFile, mkdir, readdir, readFile, rm, symlink } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import { Decoder } from '../../src/index.ts';
 import { LocalDatabase } from '../../src/db.ts';
@@ -251,6 +252,47 @@ test('an instance does not write a TXID again once the retention removed its fil
   tdb.db.exec("INSERT INTO t (name) VALUES ('d')");
   assert.equal((await a.sync())?.minTXID, 4n);
   assert.deepEqual((await a.l0Files()).map((file) => file.minTXID), [1n, 3n, 4n]);
+});
+
+test('two paths to the same database are one local cache', async (t) => {
+  const tdb = createWALDB(['a']);
+  const a = await LocalDatabase.open(tdb.path);
+  // The same file, by another spelling of its path
+  const b = await LocalDatabase.open(join(dirname(tdb.path), '.', 'nowhere', '..', basename(tdb.path)));
+  t.after(() => a.close());
+  t.after(() => b.close());
+  t.after(() => tdb.close());
+
+  assert.equal((await a.sync())?.minTXID, 1n);
+  tdb.db.exec("INSERT INTO t (name) VALUES ('b')");
+  assert.equal((await b.sync())?.minTXID, 2n);
+  tdb.db.exec("INSERT INTO t (name) VALUES ('c')");
+  assert.equal((await b.sync())?.minTXID, 3n);
+  await rm(b.ltxPath(0, 2n, 2n));
+
+  tdb.db.exec("INSERT INTO t (name) VALUES ('d')");
+  assert.equal((await a.sync())?.minTXID, 4n);
+});
+
+test('a file added to the local ones by something else is seen by the next sync', async (t) => {
+  const tdb = createWALDB(['a']);
+  const db = await LocalDatabase.open(tdb.path);
+  t.after(() => db.close());
+  t.after(() => tdb.close());
+
+  await db.sync();
+  tdb.db.exec("INSERT INTO t (name) VALUES ('b')");
+  await db.sync();
+  assert.equal(await db.pos(), 2n);
+
+  // What another thread or process which syncs the same database leaves: a newer file, which this instance did not
+  // write and was not told of. A moment later, as a file system which dates its changes coarsely needs.
+  await sleep(50);
+  await copyFile(db.ltxPath(0, 2n, 2n), db.ltxPath(0, 7n, 7n));
+
+  assert.equal(await db.pos(), 7n);
+  tdb.db.exec("INSERT INTO t (name) VALUES ('c')");
+  assert.equal((await db.sync())?.minTXID, 8n);
 });
 
 test('a sync which resumes holds the frames it reads, not a buffer of the size of the WAL', async (t) => {

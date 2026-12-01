@@ -13,7 +13,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
-import { link, open, readFile, readdir, rename, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
+import { link, open, realpath, readFile, readdir, rename, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import { endianness } from 'node:os';
 import nodePath from 'node:path';
 
@@ -290,6 +290,17 @@ interface SyncState {
   max: { level: number; minTXID: bigint; maxTXID: bigint };
   base: bigint;
   prev: { walOffset: number; walSize: number; salt1: number; salt2: number; commit: number };
+  /** When the level-0 directory was last changed, as of the publication of `max`. */
+  changed: bigint;
+}
+
+/** When a directory was last changed, i.e. had an entry added or removed; 0 when it is not there. */
+async function levelZeroChange(dir: string): Promise<bigint> {
+  try {
+    return (await stat(dir, { bigint: true })).mtimeNs;
+  } catch {
+    return 0n;
+  }
 }
 
 /** The state of the local files of each database, by the path of its local cache. */
@@ -320,17 +331,38 @@ export class LocalDatabase {
    * {@link sync}.
    */
   private get last(): SyncState | null {
-    return syncStates.get(this.metaPath) ?? null;
+    return syncStates.get(this.stateKey) ?? null;
   }
 
   private set last(state: SyncState | null) {
-    if (state === null) syncStates.delete(this.metaPath);
-    else syncStates.set(this.metaPath, state);
+    if (state === null) syncStates.delete(this.stateKey);
+    else syncStates.set(this.stateKey, state);
   }
 
-  private constructor(path: string, metaPath: string, pageSize: number, openReader: OpenReader) {
+  /** The canonical path of the local cache: what its state is kept under. */
+  private readonly stateKey: string;
+
+  /**
+   * The state the last sync left, if the level-0 directory was not changed
+   * since: a file published or removed there by anything which does not share
+   * this state, another thread or another process, changes its modification
+   * time, and the local files are then read again. This tells such a writer
+   * apart whenever the file system dates the two changes differently, which a
+   * coarse clock does not for two changes a moment apart: the local files of
+   * a database are for one thread of one process to write.
+   */
+  private async currentState(): Promise<SyncState | null> {
+    const state = this.last;
+    if (state === null) return null;
+    if ((await levelZeroChange(this.ltxLevelDir(0))) === state.changed) return state;
+    this.last = null;
+    return null;
+  }
+
+  private constructor(path: string, metaPath: string, pageSize: number, openReader: OpenReader, stateKey: string) {
     this.path = path;
     this.metaPath = metaPath;
+    this.stateKey = stateKey;
     this.pageSize = pageSize;
     this.openReader = openReader;
   }
@@ -356,7 +388,8 @@ export class LocalDatabase {
       /* database not present yet; use default page size */
     }
 
-    return new LocalDatabase(path, metaPath, pageSize, openReader);
+    // Two paths to the same database, e.g. `data/app.db` and `./data/app.db`, are one local cache.
+    return new LocalDatabase(path, metaPath, pageSize, openReader, await realpath(metaPath));
   }
 
   /** WalPath returns the path to the database's WAL file. */
@@ -527,7 +560,8 @@ export class LocalDatabase {
    * restore if it is higher (0 if none).
    */
   async pos(): Promise<bigint> {
-    if (this.last !== null) return this.last.max.maxTXID;
+    const state = await this.currentState();
+    if (state !== null) return state.max.maxTXID;
     const m = await this.maxFile();
     const base = await this.baseTXID();
     return m === null || m.maxTXID < base ? base : m.maxTXID;
@@ -641,7 +675,7 @@ export class LocalDatabase {
       max: { level: number; minTXID: bigint; maxTXID: bigint } | null;
       base: bigint;
       prev?: { walOffset: number; walSize: number; salt1: number; salt2: number; commit: number };
-    } = this.last ?? { max: await this.maxFile(), base: await this.baseTXID() };
+    } = (await this.currentState()) ?? { max: await this.maxFile(), base: await this.baseTXID() };
     const pos = known.max === null || known.max.maxTXID < known.base ? known.base : known.max.maxTXID;
     const txID = pos + 1n;
 
@@ -791,6 +825,7 @@ export class LocalDatabase {
         max: { level: 0, minTXID: txID, maxTXID: txID },
         base: known.base,
         prev: { walOffset: offset, walSize: headerWalSize, salt1, salt2, commit: finalCommit },
+        changed: await levelZeroChange(this.ltxLevelDir(0)),
       };
 
       const size = (await stat(filename)).size;
@@ -871,7 +906,7 @@ export class LocalDatabase {
    */
   async checkpointToken(): Promise<CheckpointToken> {
     const pos = await this.pos();
-    const prev = await this.prevSyncInfo();
+    const prev = await this.prevSyncInfo(await this.currentState());
     // The frames the last sync covered, all in the WAL with prev's salts.
     const end = prev === null ? 0 : prev.walOffset + prev.walSize;
     const frames = (end - WALHeaderSize) / (this.pageSize + WALFrameHeaderSize);
@@ -1055,7 +1090,7 @@ export class LocalDatabase {
       max: { level: number; minTXID: bigint; maxTXID: bigint } | null;
       base: bigint;
       prev?: { walOffset: number; walSize: number; salt1: number; salt2: number; commit: number };
-    } | null = this.last,
+    } | null,
   ): Promise<{
     walOffset: number;
     walSize: number;
@@ -1115,11 +1150,9 @@ export class LocalDatabase {
  * already: returns whether it was moved. A hard link fails when the name is
  * taken, where a rename would write over it.
  *
- * On a file system without hard links the file is renamed, as it always was
- * before the link: nothing there tells two writers of the same name apart at
- * once, so the name is not looked for first, which would only look safe. The
- * instances of a process do not meet there, since they share their position;
- * two processes which write the local files of one database do.
+ * A file system without hard links has no such operation: a rename there
+ * would let two syncs write the same TXID, each told that it did. The sync
+ * fails, and says why.
  */
 async function publish(tmp: string, filename: string): Promise<boolean> {
   try {
@@ -1127,9 +1160,12 @@ async function publish(tmp: string, filename: string): Promise<boolean> {
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'EEXIST') return false;
-    if (code !== 'EPERM' && code !== 'ENOSYS' && code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'EXDEV') throw err;
-    await rename(tmp, filename);
-    return true;
+    if (code === 'EPERM' || code === 'ENOSYS' || code === 'ENOTSUP' || code === 'EOPNOTSUPP' || code === 'EXDEV') {
+      throw new DatabaseError(
+        `sync: the file system of the local LTX files does not support hard links (${code}), which publish a file without writing over another one: ${nodePath.dirname(filename)}`,
+      );
+    }
+    throw err;
   }
   await rm(tmp, { force: true });
   return true;
