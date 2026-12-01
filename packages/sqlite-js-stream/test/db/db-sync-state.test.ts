@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, readFile, symlink } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { Decoder } from '../../src/index.ts';
@@ -198,6 +198,59 @@ test('two instances on the same database never write the same TXID', async (t) =
 
   tdb.db.exec("INSERT INTO t (name) VALUES ('d')");
   assert.equal((await b.sync())?.minTXID, 4n);
+});
+
+test('two instances which sync at the same time write two files, each with its own bytes', async (t) => {
+  const tdb = createWALDB(['a']);
+  const a = await LocalDatabase.open(tdb.path);
+  const b = await LocalDatabase.open(tdb.path);
+  t.after(() => a.close());
+  t.after(() => b.close());
+  t.after(() => tdb.close());
+
+  await a.sync();
+
+  for (let round = 0; round < 10; round++) {
+    tdb.db.exec(`INSERT INTO t (name) VALUES ('round ${round}')`);
+    // Both see the same newest file, and the same write to sync
+    const results = await Promise.all([a.sync(), b.sync()]);
+    const written = results.filter((info) => info !== null);
+    assert.ok(written.length >= 1, 'the write was synced');
+    assert.equal(new Set(written.map((info) => info!.minTXID)).size, written.length, 'no TXID was written twice');
+  }
+
+  // Every file is whole, follows the one before it in the WAL, and no temporary file is left
+  const names = await readdir(a.ltxLevelDir(0));
+  assert.deepEqual(names.filter((name) => name.endsWith('.tmp')), []);
+  const pos = await a.pos();
+  let end = 0n;
+  for (let i = 1n; i <= pos; i++) {
+    const { header } = await describe(a, i);
+    if (i > 1n) assert.equal(header.walOffset, end, `the file ${i} starts where the file ${i - 1n} ended`);
+    end = header.walOffset + header.walSize;
+  }
+});
+
+test('an instance does not write a TXID again once the retention removed its file', async (t) => {
+  const tdb = createWALDB(['a']);
+  const a = await LocalDatabase.open(tdb.path);
+  const b = await LocalDatabase.open(tdb.path);
+  t.after(() => a.close());
+  t.after(() => b.close());
+  t.after(() => tdb.close());
+
+  assert.equal((await a.sync())?.minTXID, 1n);
+  tdb.db.exec("INSERT INTO t (name) VALUES ('b')");
+  assert.equal((await b.sync())?.minTXID, 2n);
+  tdb.db.exec("INSERT INTO t (name) VALUES ('c')");
+  assert.equal((await b.sync())?.minTXID, 3n);
+
+  // What the retention does to a local file of level 0 which was uploaded: its name is free again
+  await rm(b.ltxPath(0, 2n, 2n));
+
+  tdb.db.exec("INSERT INTO t (name) VALUES ('d')");
+  assert.equal((await a.sync())?.minTXID, 4n);
+  assert.deepEqual((await a.l0Files()).map((file) => file.minTXID), [1n, 3n, 4n]);
 });
 
 test('a sync which resumes holds the frames it reads, not a buffer of the size of the WAL', async (t) => {

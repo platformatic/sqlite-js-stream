@@ -11,9 +11,9 @@
  */
 
 import { DatabaseSync } from 'node:sqlite';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
-import { access, link, open, readFile, readdir, rename, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
+import { link, open, readFile, readdir, rename, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import { endianness } from 'node:os';
 import nodePath from 'node:path';
 
@@ -285,6 +285,16 @@ function headerPageSize(buf: Uint8Array): number {
  * LocalDatabase reads a database + WAL from disk, tracks the local replicated
  * position, and builds LTX files in the local cache.
  */
+/** What the last sync of a database published, see {@link LocalDatabase}. */
+interface SyncState {
+  max: { level: number; minTXID: bigint; maxTXID: bigint };
+  base: bigint;
+  prev: { walOffset: number; walSize: number; salt1: number; salt2: number; commit: number };
+}
+
+/** The state of the local files of each database, by the path of its local cache. */
+const syncStates = new Map<string, SyncState>();
+
 export class LocalDatabase {
   readonly path: string;
   readonly metaPath: string;
@@ -293,19 +303,30 @@ export class LocalDatabase {
   private openReader: OpenReader;
   private pageLoader: PageLoader | null = null;
   /**
-   * What the last sync of this instance published: the newest local file, the
-   * TXID of the last restore, and where that sync ended in the WAL, as its
-   * header says. The next sync starts from it without reading it back from
-   * the disk. It is the local position only: what the replica has is another
-   * matter, and a file whose upload failed is still there to upload. Null
-   * until a sync publishes a file, and after anything else changed the local
-   * files, see {@link invalidate}.
+   * What the last sync published: the newest local file, the TXID of the
+   * last restore, and where that sync ended in the WAL, as its header says.
+   * The next sync starts from it without reading it back from the disk. It is
+   * the local position only: what the replica has is another matter, and a
+   * file whose upload failed is still there to upload. Null until a sync
+   * publishes a file, and after anything else changed the local files, see
+   * {@link invalidate}.
+   *
+   * It is kept for the local files, not for this instance: the instances of a
+   * process on the same database share it, so that one which syncs after
+   * another starts from the file the other published, also once the retention
+   * removed the files in between. The local files of a database are written
+   * by one process: another process which wrote them is found out only when
+   * it left a file under the name this one is about to use, see
+   * {@link sync}.
    */
-  private last: {
-    max: { level: number; minTXID: bigint; maxTXID: bigint };
-    base: bigint;
-    prev: { walOffset: number; walSize: number; salt1: number; salt2: number; commit: number };
-  } | null = null;
+  private get last(): SyncState | null {
+    return syncStates.get(this.metaPath) ?? null;
+  }
+
+  private set last(state: SyncState | null) {
+    if (state === null) syncStates.delete(this.metaPath);
+    else syncStates.set(this.metaPath, state);
+  }
 
   private constructor(path: string, metaPath: string, pageSize: number, openReader: OpenReader) {
     this.path = path;
@@ -721,7 +742,9 @@ export class LocalDatabase {
       const dir = this.ltxLevelDir(0);
       await mkdirAll(dir);
       const filename = this.ltxPath(0, txID, txID);
-      const tmp = `${filename}.tmp`;
+      // A name of its own: two syncs which write the same TXID at once must not write the same file, or the one
+      // which publishes first would see its bytes changed by the other.
+      const tmp = `${filename}.${randomUUID()}.tmp`;
 
       // A snapshot covers the WAL up to its last commit frame, so the next
       // sync resumes right after it (not after uncommitted frames).
@@ -1090,8 +1113,13 @@ export class LocalDatabase {
 /**
  * Moves a file which was just written to its name, unless a file is there
  * already: returns whether it was moved. A hard link fails when the name is
- * taken, where a rename would write over it; on a file system without hard
- * links, the name is looked for first.
+ * taken, where a rename would write over it.
+ *
+ * On a file system without hard links the file is renamed, as it always was
+ * before the link: nothing there tells two writers of the same name apart at
+ * once, so the name is not looked for first, which would only look safe. The
+ * instances of a process do not meet there, since they share their position;
+ * two processes which write the local files of one database do.
  */
 async function publish(tmp: string, filename: string): Promise<boolean> {
   try {
@@ -1100,13 +1128,8 @@ async function publish(tmp: string, filename: string): Promise<boolean> {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'EEXIST') return false;
     if (code !== 'EPERM' && code !== 'ENOSYS' && code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'EXDEV') throw err;
-    try {
-      await access(filename);
-      return false;
-    } catch {
-      await rename(tmp, filename);
-      return true;
-    }
+    await rename(tmp, filename);
+    return true;
   }
   await rm(tmp, { force: true });
   return true;
