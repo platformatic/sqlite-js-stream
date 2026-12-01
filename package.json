@@ -4,7 +4,7 @@
   "description": "Monorepo for @platformatic/sqlite-js-stream and its addons",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@12.23.0",
+  "packageManager": "pnpm@12.25.1",
   "engines": {
     "node": ">=24"
   },
