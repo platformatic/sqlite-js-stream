@@ -346,6 +346,7 @@ export class Replica {
   private logger: Logger;
   private posValue: bigint | null = null;
   private db: LocalDatabase | null = null;
+  private opening: Promise<LocalDatabase> | null = null;
   private compactionLevelsValue: CompactionLevels = defaultCompactionLevels();
   private leaserValue: Leaser | null = null;
   private leasePrimary = true;
@@ -460,15 +461,23 @@ export class Replica {
    * missing page then fails, where it would return zeros otherwise.
    */
   private async localDb(): Promise<LocalDatabase> {
-    if (this.db === null) {
-      const vfs = this.paged !== null ? this.pagedVfs : null;
-      const openReader: OpenReader | undefined =
-        this.openReader ?? (vfs !== null ? (path) => new DatabaseSync(vfs.databaseUri(path), { readOnly: true }) : undefined);
-      this.db = await LocalDatabase.open(this.path, openReader);
-      const paged = this.paged;
-      if (paged !== null) this.db.setPageLoader((pgno) => paged.load(pgno));
-    }
-    return this.db;
+    if (this.db !== null) return this.db;
+    // Calls which overlap while it opens get the same instance: the local files are for one instance to write.
+    this.opening ??= this.openLocal().finally(() => {
+      this.opening = null;
+    });
+    return this.opening;
+  }
+
+  private async openLocal(): Promise<LocalDatabase> {
+    const vfs = this.paged !== null ? this.pagedVfs : null;
+    const openReader: OpenReader | undefined =
+      this.openReader ?? (vfs !== null ? (path) => new DatabaseSync(vfs.databaseUri(path), { readOnly: true }) : undefined);
+    const db = await LocalDatabase.open(this.path, openReader);
+    const paged = this.paged;
+    if (paged !== null) db.setPageLoader((pgno) => paged.load(pgno));
+    this.db = db;
+    return db;
   }
 
   /** Pos returns the current replicated position (max level-0 maxTXID). */

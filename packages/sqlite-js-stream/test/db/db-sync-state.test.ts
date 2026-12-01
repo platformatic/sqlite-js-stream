@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
-import { copyFile, mkdir, readdir, readFile, rm, symlink } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { chmod, copyFile, mkdir, readdir, readFile, rm, symlink } from 'node:fs/promises';
+import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { Decoder } from '../../src/index.ts';
@@ -157,6 +157,31 @@ test('when the WAL was reset behind its back, a sync reads it whole and writes a
   assert.equal(last.header.walOffset, snapshot.header.walOffset + snapshot.header.walSize);
 });
 
+const cannotDenyReads = process.platform === 'win32' || process.getuid?.() === 0;
+
+test('a WAL which cannot be read fails the sync and the snapshot, and no TXID is written', { skip: cannotDenyReads }, async (t) => {
+  const tdb = createWALDB(['a']);
+  const db = await LocalDatabase.open(tdb.path);
+  t.after(() => db.close());
+  t.after(() => tdb.close());
+
+  // The reader of the instance has the WAL open already: only the reads of the instance itself fail
+  assert.equal((await db.sync())?.minTXID, 1n);
+  tdb.db.exec("INSERT INTO t (name) VALUES ('b')");
+
+  await chmod(db.walPath(), 0o000);
+  // A sync which resumes reads the end of the WAL, a snapshot reads it whole
+  await assert.rejects(db.sync(), { code: 'EACCES' });
+  await assert.rejects(db.snapshot(), { code: 'EACCES' });
+  assert.equal(await db.pos(), 1n);
+  assert.deepEqual(await readdir(db.ltxLevelDir(0)), ['0000000000000001-0000000000000001.ltx']);
+  await assert.rejects(readdir(db.ltxLevelDir(9)), { code: 'ENOENT' });
+
+  await chmod(db.walPath(), 0o644);
+  assert.equal((await db.sync())?.minTXID, 2n);
+  assert.ok((await describe(db, 2n)).pages <= 2);
+});
+
 test('a sync with nothing to write keeps the position, and the next write follows it', async (t) => {
   const tdb = createWALDB(['a']);
   const db = await LocalDatabase.open(tdb.path);
@@ -255,9 +280,9 @@ test('an instance does not write a TXID again once the retention removed its fil
   assert.deepEqual((await a.l0Files()).map((file) => file.minTXID), [1n, 3n, 4n]);
 });
 
-test('the syncs of two instances on the same database run one at a time', async (t) => {
+test('the syncs and the snapshots of an instance run one at a time', async (t) => {
   const tdb = createWALDB(['a']);
-  // Each sync holds a read transaction from after it picked its TXID to after it published it: none may overlap
+  // Each of them holds a read transaction while it reads the database: none may overlap
   let reading = 0;
   let overlapped = false;
   const openReader = (path: string) => {
@@ -272,57 +297,21 @@ test('the syncs of two instances on the same database run one at a time', async 
       close: () => conn.close(),
     };
   };
-  const a = await LocalDatabase.open(tdb.path, openReader);
-  const b = await LocalDatabase.open(tdb.path, openReader);
-  t.after(() => a.close());
-  t.after(() => b.close());
+  const db = await LocalDatabase.open(tdb.path, openReader);
+  t.after(() => db.close());
   t.after(() => tdb.close());
 
-  await a.sync();
+  await db.sync();
 
   for (let round = 0; round < 10; round++) {
     tdb.db.exec(`INSERT INTO t (name) VALUES ('round ${round}')`);
-    const first = a.sync();
-    // While the first one is on its way: two syncs of the other instance, then what the retention does to a file
-    const others = (async () => {
-      const one = await b.sync();
-      tdb.db.exec(`INSERT INTO t (name) VALUES ('more ${round}')`);
-      const two = await b.sync();
-      if (one !== null) await rm(b.ltxPath(0, one.minTXID, one.maxTXID), { force: true });
-      b.invalidate();
-      return [one, two];
-    })();
-
-    const written = [await first, ...(await others)].filter((info) => info !== null);
-    assert.equal(new Set(written.map((info) => info!.minTXID)).size, written.length, 'no TXID was written twice');
-
-    // The position is the newest file which is there, for both
-    const newest = (await a.l0Files()).at(-1)!.maxTXID;
-    assert.equal(await a.pos(), newest);
-    assert.equal(await b.pos(), newest);
+    const results = await Promise.all([db.sync(), db.snapshot(), db.sync()]);
+    const written = [results[0], results[2]].filter((info) => info !== null);
+    assert.equal(written.length, 1, 'the write was synced once');
+    assert.equal(written[0]!.minTXID, BigInt(round + 2));
   }
 
-  assert.equal(overlapped, false, 'two syncs ran at the same time');
-});
-
-test('two paths to the same database are one local cache', async (t) => {
-  const tdb = createWALDB(['a']);
-  const a = await LocalDatabase.open(tdb.path);
-  // The same file, by another spelling of its path
-  const b = await LocalDatabase.open(join(dirname(tdb.path), '.', 'nowhere', '..', basename(tdb.path)));
-  t.after(() => a.close());
-  t.after(() => b.close());
-  t.after(() => tdb.close());
-
-  assert.equal((await a.sync())?.minTXID, 1n);
-  tdb.db.exec("INSERT INTO t (name) VALUES ('b')");
-  assert.equal((await b.sync())?.minTXID, 2n);
-  tdb.db.exec("INSERT INTO t (name) VALUES ('c')");
-  assert.equal((await b.sync())?.minTXID, 3n);
-  await rm(b.ltxPath(0, 2n, 2n));
-
-  tdb.db.exec("INSERT INTO t (name) VALUES ('d')");
-  assert.equal((await a.sync())?.minTXID, 4n);
+  assert.equal(overlapped, false, 'two of them ran at the same time');
 });
 
 test('a file added to the local ones by something else is seen by the next sync', async (t) => {

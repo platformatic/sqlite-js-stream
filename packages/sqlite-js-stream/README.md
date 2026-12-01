@@ -771,6 +771,7 @@ single-writer, single-file database. If host A has `row id=1 → "X"` and host B
 | Each host owns a **different** database                 | Give each its own prefix, e.g. `app/${tenantId}` — separate backup per DB, no conflict. |
 | Multiple app instances sharing one consistent dataset | Don't use SQLite + this replication. Use a client-server DB (Postgres/MySQL) or a real shared-file lock + single writer. |
 | Same data on every host (failover / DR)                 | Keep exactly one writer. On failover, **restore the standby from S3 first**, then let it take the lease — don't let a stale local file start writing. |
+| Several `Replica` objects on the same database file     | Don't. Create one `Replica` per database file, in one thread of one process: it owns the local files in `<db>-litestream/` and keeps its position in them in memory. A second one writing there at the same time can write a transaction ID twice. |
 
 ---
 

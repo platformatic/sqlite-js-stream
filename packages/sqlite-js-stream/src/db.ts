@@ -13,7 +13,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
-import { link, open, realpath, readFile, readdir, rename, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
+import { link, open, readFile, readdir, rename, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import { endianness } from 'node:os';
 import nodePath from 'node:path';
 
@@ -45,7 +45,7 @@ import {
 } from './wal/index.ts';
 import { SnapshotLevel } from './replica-client.ts';
 import { mkdirAll } from './util/fs.ts';
-import { DatabaseError, ErrIncompleteDatabase } from './errors.ts';
+import { DatabaseError, ErrIncompleteDatabase, LTXFormatError } from './errors.ts';
 
 /**
  * ReaderConnection is the minimal SQLite connection used to pin a WAL read
@@ -303,31 +303,7 @@ async function levelZeroChange(dir: string): Promise<bigint> {
   }
 }
 
-/** The state of the local files of each database, by the path of its local cache. */
-const syncStates = new Map<string, SyncState>();
-
-/** The last sync or snapshot of each local cache which runs or waits, see {@link exclusive}. */
-const syncQueues = new Map<string, Promise<void>>();
-
-/**
- * Runs `fn` once the syncs and the snapshots of the same local cache which
- * were asked for before it are done. A sync picks its TXID from the local
- * files and publishes it some awaits later: another instance which synced in
- * between, with the retention removing its file, would leave the name free
- * for a TXID which is not the newest anymore.
- */
-function exclusive<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const run = (syncQueues.get(key) ?? Promise.resolve()).then(fn);
-  const done = run.then(
-    () => {},
-    () => {},
-  );
-  syncQueues.set(key, done);
-  void done.then(() => {
-    if (syncQueues.get(key) === done) syncQueues.delete(key);
-  });
-  return run;
-}
+const noop = (): void => {};
 
 export class LocalDatabase {
   readonly path: string;
@@ -345,34 +321,37 @@ export class LocalDatabase {
    * publishes a file, and after anything else changed the local files, see
    * {@link invalidate}.
    *
-   * It is kept for the local files, not for this instance: the instances of a
-   * process on the same database share it, so that one which syncs after
-   * another starts from the file the other published, also once the retention
-   * removed the files in between. The local files of a database are written
-   * by one process: another process which wrote them is found out only when
-   * it left a file under the name this one is about to use, see
-   * {@link sync}.
+   * It belongs to this instance: the local files of a database are for one
+   * instance to write. Another writer, be it a second instance, another
+   * thread or another process, is found out by the change it leaves on the
+   * level-0 directory, see {@link currentState}, or by the file it left under
+   * the name this one is about to use, see {@link sync}.
    */
-  private get last(): SyncState | null {
-    return syncStates.get(this.stateKey) ?? null;
-  }
+  private last: SyncState | null = null;
 
-  private set last(state: SyncState | null) {
-    if (state === null) syncStates.delete(this.stateKey);
-    else syncStates.set(this.stateKey, state);
-  }
+  /** The last sync or snapshot of this instance which runs or waits, see {@link exclusive}. */
+  private queue: Promise<void> = Promise.resolve();
 
-  /** The canonical path of the local cache: what its state is kept under. */
-  private readonly stateKey: string;
+  /**
+   * Runs `fn` once the syncs and the snapshots asked to this instance before
+   * it are done: a sync picks its TXID from the local files and publishes it
+   * some awaits later, and a snapshot in between would read files which are
+   * about to change.
+   */
+  private exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn);
+    this.queue = run.then(noop, noop);
+    return run;
+  }
 
   /**
    * The state the last sync left, if the level-0 directory was not changed
-   * since: a file published or removed there by anything which does not share
-   * this state, another thread or another process, changes its modification
+   * since: a file published or removed there by anything else, another
+   * instance, thread or process, changes its modification
    * time, and the local files are then read again. This tells such a writer
    * apart whenever the file system dates the two changes differently, which a
    * coarse clock does not for two changes a moment apart: the local files of
-   * a database are for one thread of one process to write.
+   * a database are for one instance to write.
    */
   private async currentState(): Promise<SyncState | null> {
     const state = this.last;
@@ -382,10 +361,9 @@ export class LocalDatabase {
     return null;
   }
 
-  private constructor(path: string, metaPath: string, pageSize: number, openReader: OpenReader, stateKey: string) {
+  private constructor(path: string, metaPath: string, pageSize: number, openReader: OpenReader) {
     this.path = path;
     this.metaPath = metaPath;
-    this.stateKey = stateKey;
     this.pageSize = pageSize;
     this.openReader = openReader;
   }
@@ -411,8 +389,7 @@ export class LocalDatabase {
       /* database not present yet; use default page size */
     }
 
-    // Two paths to the same database, e.g. `data/app.db` and `./data/app.db`, are one local cache.
-    return new LocalDatabase(path, metaPath, pageSize, openReader, await realpath(metaPath));
+    return new LocalDatabase(path, metaPath, pageSize, openReader);
   }
 
   /** WalPath returns the path to the database's WAL file. */
@@ -621,8 +598,10 @@ export class LocalDatabase {
         let range: { minTXID: bigint; maxTXID: bigint };
         try {
           range = parseFilename(entry.name);
-        } catch {
-          continue;
+        } catch (err) {
+          // Not the name of an LTX file, e.g. a temporary file of a sync: it is not a local file to count.
+          if (err instanceof LTXFormatError) continue;
+          throw err;
         }
         if (best === null || range.maxTXID > best.maxTXID) best = { level, ...range };
       }
@@ -680,11 +659,11 @@ export class LocalDatabase {
    * keeps in memory: the sync then reads the local files again and writes the
    * TXID which follows them.
    *
-   * The syncs and the snapshots of the instances of a process on the same
-   * database run one at a time, from the choice of a TXID to its publication.
+   * The syncs and the snapshots of an instance run one at a time, from the
+   * choice of a TXID to its publication.
    */
   sync(): Promise<FileInfo | null> {
-    return exclusive(this.stateKey, async () => {
+    return this.exclusive(async () => {
       const first = await this.syncOnce();
       if (first !== 'taken') return first;
       const second = await this.syncOnce();
@@ -965,7 +944,7 @@ export class LocalDatabase {
    * a snapshot would cover no data (empty database).
    */
   snapshot(): Promise<FileInfo | null> {
-    return exclusive(this.stateKey, () => this.snapshotNow());
+    return this.exclusive(() => this.snapshotNow());
   }
 
   private async snapshotNow(): Promise<FileInfo | null> {
@@ -1084,8 +1063,10 @@ export class LocalDatabase {
     let fh: FileHandle;
     try {
       fh = await open(this.walPath(), 'r');
-    } catch {
-      return new Uint8Array(0);
+    } catch (err) {
+      // No WAL: nothing was written since the last checkpoint, or the database is not in WAL mode yet.
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return new Uint8Array(0);
+      throw err;
     }
     try {
       const size = (await fh.stat()).size;
@@ -1101,8 +1082,6 @@ export class LocalDatabase {
       }
       // The WAL may have grown since its size was read, never shrunk without being reset: what was read is its length.
       return new PartialWAL(start + read < size ? start + read : size, header, start, tail.subarray(0, read));
-    } catch {
-      return new Uint8Array(0);
     } finally {
       await fh.close();
     }
@@ -1111,8 +1090,11 @@ export class LocalDatabase {
   private async readWalOrEmpty(): Promise<Uint8Array> {
     try {
       return new Uint8Array(await readFile(this.walPath()));
-    } catch {
-      return new Uint8Array(0);
+    } catch (err) {
+      // No WAL: nothing was written since the last checkpoint, or the database is not in WAL mode yet. Any other
+      // failure must not look like one: the file would be built from the database without what is in the WAL.
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return new Uint8Array(0);
+      throw err;
     }
   }
 
