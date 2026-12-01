@@ -240,90 +240,68 @@ test('writeLtxFiles writes nothing when a file exists already', { skip }, async 
   assert.deepEqual(await txIDs(b), []);
 });
 
-// A connection whose transactions commit, and whose answer to the commit is then lost. With `dead`, nothing can be
-// asked on it afterwards either.
-function losingTheCommit(sql: Sql, { dead = false } = {}): Sql {
-  let lost = false;
+// A connection whose transactions commit, and whose answer to the commit is then lost
+function losingTheCommit(sql: Sql): Sql {
   return new Proxy(sql, {
     get(target, property, receiver) {
       if (property === 'begin') {
         return async (...args: unknown[]) => {
           await (target.begin as (...a: unknown[]) => Promise<unknown>)(...args);
-          lost = true;
           throw new Error('the connection was lost');
         };
       }
       return Reflect.get(target, property, receiver);
     },
-    apply(target, thisArg, args) {
-      if (dead && lost) throw new Error('the connection is closed');
-      return Reflect.apply(target as unknown as (...a: unknown[]) => unknown, thisArg, args);
-    },
   }) as Sql;
 }
 
-test('writeLtxFiles succeeds when the answer to its commit is lost and the files are stored', { skip }, async (t) => {
-  const { sql, client } = setup(t);
-  await client(makePrefix()).init();
-  const lossy = losingTheCommit(sql);
-  const a = new PgReplicaClient({
-    sql: lossy,
-    prefix: makePrefix(),
-    tablePrefix,
-    createTables: false,
-  });
-  const b = new PgReplicaClient({
-    sql: lossy,
-    prefix: makePrefix(),
-    tablePrefix,
-    createTables: false,
-  });
+test(
+  'writeLtxFiles tells that it cannot know whether the files were written when its commit fails',
+  { skip },
+  async (t) => {
+    const { sql, client } = setup(t);
+    await client(makePrefix()).init();
+    const a = new PgReplicaClient({
+      sql: losingTheCommit(sql),
+      prefix: makePrefix(),
+      tablePrefix,
+      createTables: false,
+    });
 
-  const results = await PgReplicaClient.writeLtxFiles([
-    { client: a, level: 0, minTXID: 1n, maxTXID: 1n, body: makeBody(1n, 10) },
-    { client: b, level: 0, minTXID: 1n, maxTXID: 1n, body: makeBody(1n, 20) },
-  ]);
+    await assert.rejects(
+      PgReplicaClient.writeLtxFiles([
+        { client: a, level: 0, minTXID: 1n, maxTXID: 1n, body: makeBody(1n, 10) },
+        { client: a, level: 0, minTXID: 2n, maxTXID: 2n, body: makeBody(2n, 10) },
+      ]),
+      (err: unknown) => err instanceof PgWriteLtxFilesError && err.outcome === 'unknown',
+    );
+    // Here they were written: a caller which writes them again finds them there
+    assert.deepEqual(await txIDs(client(a.prefix)), [1n, 2n]);
+  },
+);
 
-  assert.deepEqual(
-    results.map((result) => result.info?.size),
-    [makeBody(1n, 10).length, makeBody(1n, 20).length],
-  );
-  assert.deepEqual(await txIDs(client(a.prefix)), [1n]);
-  assert.deepEqual(await txIDs(client(b.prefix)), [1n]);
-});
+test(
+  'writeLtxFiles leaves out the files of a replica which come after one of a superseded client',
+  { skip },
+  async (t) => {
+    const { client } = setup(t);
+    const prefix = makePrefix();
+    const stale = client(prefix, 1n);
+    await stale.registerGeneration(1n);
+    const current = client(prefix, 2n);
+    await current.registerGeneration(2n);
 
-test('writeLtxFiles tells when it cannot know whether the files were written', { skip }, async (t) => {
-  const { sql, client } = setup(t);
-  await client(makePrefix()).init();
-  const a = new PgReplicaClient({
-    sql: losingTheCommit(sql, { dead: true }),
-    prefix: makePrefix(),
-    tablePrefix,
-    createTables: false,
-  });
+    // Written, the second would leave the replica with 2 and without 1
+    const results = await PgReplicaClient.writeLtxFiles([
+      { client: stale, level: 0, minTXID: 1n, maxTXID: 1n, body: makeBody(1n, 10) },
+      { client: current, level: 0, minTXID: 2n, maxTXID: 2n, body: makeBody(2n, 10) },
+    ]);
 
-  await assert.rejects(
-    PgReplicaClient.writeLtxFiles([
-      {
-        client: a,
-        level: 0,
-        minTXID: 1n,
-        maxTXID: 1n,
-        body: makeBody(1n, 10),
-      },
-      {
-        client: a,
-        level: 0,
-        minTXID: 2n,
-        maxTXID: 2n,
-        body: makeBody(2n, 10),
-      },
-    ]),
-    (err: unknown) => err instanceof PgWriteLtxFilesError && err.outcome === 'unknown',
-  );
-  // They were written: a caller which looks before it writes again finds them
-  assert.deepEqual(await txIDs(client(a.prefix)), [1n, 2n]);
-});
+    assert.ok(results[0].error instanceof ErrGenerationSuperseded);
+    assert.match(String(results[1].error), /earlier file/);
+    assert.deepEqual(await txIDs(current), []);
+  },
+);
 
 test('writeLtxFiles needs clients of the same tables, and takes no files', { skip }, async (t) => {
   const { sql, client } = setup(t);

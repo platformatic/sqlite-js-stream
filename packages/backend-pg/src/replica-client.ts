@@ -87,11 +87,12 @@ export type PgWriteLtxFileResult = { info: FileInfo; error?: undefined } | { inf
 
 /**
  * Thrown by {@link PgReplicaClient.writeLtxFiles} when the whole call fails.
- * `outcome` tells what is known of the transaction: `rolled-back` when none of
- * the files was written, and `unknown` when that could not be told, i.e. the
- * connection was lost while the transaction committed and could not be used
- * to look. With `unknown`, the files may all be stored: check before writing
- * them again.
+ * `outcome` tells what is known of the transaction: `rolled-back` when a
+ * statement failed, so none of the files was written, and `unknown` when the
+ * failure came with the commit, e.g. the connection was lost before its
+ * answer. With `unknown`, the files may all be stored, or be stored a moment
+ * later: a caller which writes them again must take a file which is there
+ * already as written.
  */
 export class PgWriteLtxFilesError extends Error {
   readonly outcome: 'rolled-back' | 'unknown';
@@ -584,21 +585,22 @@ export class PgReplicaClient implements ReplicaClient {
    * generation rows of the replicas are locked (`FOR SHARE`) first, and the
    * files of a replica whose registered generation is above the one of its
    * client are left out, with {@link ErrGenerationSuperseded} as their result.
-   * A file too short to hold a header is left out too, **and so is every later
-   * file of its replica**: a replica never gets a file whose predecessor in
-   * the call was not written, which would leave a hole in its history. The
-   * files of the other replicas are written all the same.
+   * A file too short to hold a header is left out too. **A file which is left
+   * out takes every later file of its replica with it**, whichever client
+   * they come from: a replica never gets a file whose predecessor in the call
+   * was not written, which would leave a hole in its history. The files of
+   * the other replicas are written all the same.
    *
    * Returns one result for each file, in order: its `info`, or the `error`
    * which left it out.
    *
    * Any other failure rejects the whole call with {@link PgWriteLtxFilesError}.
-   * When the transaction failed, e.g. for a file which exists already, its
+   * When a statement failed, e.g. for a file which exists already, its
    * `outcome` is `rolled-back`: nothing was written, write the files one by
-   * one. A failure can also come after the commit, when the connection is lost
-   * before its answer: the call then looks for the files. If they are all
-   * stored, with their sizes and timestamps, it returns as if it had
-   * succeeded; if it cannot look, the `outcome` is `unknown`.
+   * one. When the failure came with the commit, the `outcome` is `unknown`:
+   * the call does not look for the files, since a commit whose answer was lost
+   * can still become visible after such a look, and a file found with the
+   * same size would not prove that it is this one.
    */
   static async writeLtxFiles(files: readonly PgWriteLtxFile[]): Promise<PgWriteLtxFileResult[]> {
     if (files.length === 0) return [];
@@ -638,8 +640,8 @@ export class PgReplicaClient implements ReplicaClient {
 
     const sql = first.sql;
     const chunkSize = first.chunkSize;
-    // What the transaction stored, once its statements are done: a failure after that is one of the commit.
-    let written: BatchFileRow[] | null = null;
+    // Whether every statement of the transaction was done: a failure after that is one of the commit.
+    let statementsDone = false;
 
     try {
       await sql.begin(async (tx) => {
@@ -660,9 +662,15 @@ export class PgReplicaClient implements ReplicaClient {
         for (let i = 0; i < files.length; i++) {
           if (results[i] !== null) continue;
           const { client, level, minTXID, maxTXID, body } = files[i];
+          // An earlier file of the replica was left out, by this loop: this one would leave a hole after it.
+          if (broken.has(client.prefix)) {
+            results[i] = { error: new InvalidArgumentError('write ltx file: an earlier file of the replica was not written') };
+            continue;
+          }
           const registered = stored.get(client.prefix);
           if (client.generation !== null && registered !== undefined && registered > client.generation) {
             results[i] = { error: new ErrGenerationSuperseded(registered) };
+            broken.add(client.prefix);
             continue;
           }
 
@@ -686,42 +694,15 @@ export class PgReplicaClient implements ReplicaClient {
             ${sql(metadata.slice(i, i + BatchInsertRows), 'prefix', 'level', 'min_txid', 'max_txid', 'size', 'created_at')}
           `;
         }
-        written = metadata;
+        statementsDone = true;
       });
     } catch (err) {
-      // A statement failed: the transaction was rolled back, and nothing is stored.
-      if (written === null) {
-        throw new PgWriteLtxFilesError('rolled-back', err);
-      }
-
-      // The commit failed, or its answer was lost: whether the files are stored is read back.
-      let stored: number;
-      try {
-        stored = await first.countStored(written);
-      } catch {
-        throw new PgWriteLtxFilesError('unknown', err);
-      }
-      if (stored !== (written as BatchFileRow[]).length) {
-        throw new PgWriteLtxFilesError('rolled-back', err);
-      }
+      // A statement failed: the transaction was rolled back, and nothing is stored. Otherwise the statements were
+      // all done and the commit failed, or its answer was lost: whether the files are stored cannot be told from here.
+      throw new PgWriteLtxFilesError(statementsDone ? 'unknown' : 'rolled-back', err);
     }
 
     return results as PgWriteLtxFileResult[];
-  }
-
-  /** How many of these files are stored, with the same size and timestamp. */
-  private async countStored(files: readonly BatchFileRow[]): Promise<number> {
-    let stored = 0;
-    for (const file of files) {
-      const rows = await this.sql`
-        SELECT 1 FROM ${this.sql(this.filesTable())}
-        WHERE prefix = ${file.prefix} AND level = ${file.level}
-          AND min_txid = ${file.min_txid} AND max_txid = ${file.max_txid}
-          AND size = ${file.size} AND created_at = ${file.created_at}
-      `;
-      stored += rows.length;
-    }
-    return stored;
   }
 
   /**
