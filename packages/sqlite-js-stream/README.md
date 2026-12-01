@@ -657,6 +657,18 @@ BASELINE=1 pnpm bench:encode
 PAGE_SIZE=65536 PAGES=256 pnpm bench:encode
 ```
 
+[`bench/bench-sync-small-writes.ts`](bench/bench-sync-small-writes.ts) measures what one write pays when
+every write is followed by a sync: the time of the local step of a sync, block after block, as the local
+LTX files and the WAL grow. It should stay flat:
+
+```bash
+pnpm bench:small-writes
+# more writes:
+SYNCS=5000 BLOCK=500 pnpm bench:small-writes
+# with the WAL checkpointed as an application which bounds it does:
+CHECKPOINT=250 pnpm bench:small-writes
+```
+
 ### Compaction & retention
 
 Over time `sync()` writes one level-0 LTX file per transaction. To keep the replica bounded and

@@ -516,7 +516,9 @@ export class Replica {
     await this.client.init();
     const db = await this.localDb();
     const info = await db.sync();
-    const dbPos = await db.pos();
+    // A file which was just written is the newest one: the local position is
+    // not read again from the local files.
+    const dbPos = info !== null ? info.maxTXID : await db.pos();
     const remotePos = await this.pos();
 
     // Local TXIDs the replica already has would never be uploaded.
@@ -1369,6 +1371,8 @@ export class Replica {
     const cleanup: Array<{ destroy?: () => void }> = [];
     const readers: StreamLtxReader[] = [];
     const db = await this.localDb();
+    // A compacted file joins the local ones: the next sync reads them again.
+    db.invalidate();
     const outPath = db.ltxPath(dstLevel, minTXID, maxTXID);
     const tmpPath = `${outPath}.tmp`;
     await mkdir(nodePath.dirname(outPath), { recursive: true });
@@ -1612,6 +1616,8 @@ export class Replica {
       const p = db.ltxPath(f.level, f.minTXID, f.maxTXID);
       await rm(p, { force: true }).catch(() => {});
     }
+    // Local files are gone: the next sync reads the ones which are left.
+    db.invalidate();
     return files;
   }
 

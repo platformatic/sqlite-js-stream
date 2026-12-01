@@ -45,7 +45,8 @@
     "build": "tsc -p tsconfig.build.json",
     "prepack": "pnpm build",
     "bench": "node bench/bench-sync-restore.ts",
-    "bench:encode": "node bench/bench-ltx-encode.ts"
+    "bench:encode": "node bench/bench-ltx-encode.ts",
+    "bench:small-writes": "node bench/bench-sync-small-writes.ts"
   },
   "dependencies": {
     "lz4js": "^0.2.0"

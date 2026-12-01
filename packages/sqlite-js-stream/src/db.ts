@@ -290,6 +290,20 @@ export class LocalDatabase {
   private conn: ReaderConnection | null = null;
   private openReader: OpenReader;
   private pageLoader: PageLoader | null = null;
+  /**
+   * What the last sync of this instance published: the newest local file, the
+   * TXID of the last restore, and where that sync ended in the WAL, as its
+   * header says. The next sync starts from it without reading it back from
+   * the disk. It is the local position only: what the replica has is another
+   * matter, and a file whose upload failed is still there to upload. Null
+   * until a sync publishes a file, and after anything else changed the local
+   * files, see {@link invalidate}.
+   */
+  private last: {
+    max: { level: number; minTXID: bigint; maxTXID: bigint };
+    base: bigint;
+    prev: { walOffset: number; walSize: number; salt1: number; salt2: number; commit: number };
+  } | null = null;
 
   private constructor(path: string, metaPath: string, pageSize: number, openReader: OpenReader) {
     this.path = path;
@@ -388,6 +402,7 @@ export class LocalDatabase {
    * local LTX files first.
    */
   async recordRestore(txid: bigint, wal: RestoredWAL | null): Promise<void> {
+    this.invalidate();
     await rm(this.restorePath(), { force: true });
     await rm(this.checkpointPath(), { force: true });
     await writeFile(this.baseTXIDPath(), `${txid}\n`);
@@ -489,17 +504,47 @@ export class LocalDatabase {
    * restore if it is higher (0 if none).
    */
   async pos(): Promise<bigint> {
+    if (this.last !== null) return this.last.max.maxTXID;
     const m = await this.maxFile();
     const base = await this.baseTXID();
     return m === null || m.maxTXID < base ? base : m.maxTXID;
   }
 
-  /** Returns the local LTX file with the highest maxTXID across all levels. */
-  private async maxFile(): Promise<FileInfo | null> {
-    let best: FileInfo | null = null;
+  /**
+   * Forgets what the last sync published, so that the next sync reads the
+   * local files again. To call after the local LTX files were changed by
+   * anything but {@link sync}: a compaction, the retention, a restore.
+   */
+  invalidate(): void {
+    this.last = null;
+  }
+
+  /**
+   * Returns the TXID range of the local LTX file with the highest maxTXID
+   * across all levels. Every sync asks for it, so it reads the names of the
+   * files only: unlike {@link filesForLevel}, it does not stat each of them,
+   * which would make a sync cost grow with the number of local files.
+   */
+  private async maxFile(): Promise<{ level: number; minTXID: bigint; maxTXID: bigint } | null> {
+    let best: { level: number; minTXID: bigint; maxTXID: bigint } | null = null;
     for (let level = 0; level <= SnapshotLevel; level++) {
-      for (const f of await this.filesForLevel(level)) {
-        if (best === null || f.maxTXID > best.maxTXID) best = f;
+      let entries;
+      try {
+        entries = await readdir(this.ltxLevelDir(level), { withFileTypes: true });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw err;
+      }
+      for (const entry of entries) {
+        // As filesForLevel(): a directory or a link named as an LTX file is not one.
+        if (!entry.isFile()) continue;
+        let range: { minTXID: bigint; maxTXID: bigint };
+        try {
+          range = parseFilename(entry.name);
+        } catch {
+          continue;
+        }
+        if (best === null || range.maxTXID > best.maxTXID) best = { level, ...range };
       }
     }
     return best;
@@ -549,7 +594,15 @@ export class LocalDatabase {
   /** Sync builds a level-0 LTX file and writes it to the local cache. */
   async sync(): Promise<FileInfo | null> {
     await this.assertComplete();
-    const pos = await this.pos();
+    // The newest local file and the TXID of the last restore give the position
+    // of the sync and where it resumes from: they are what the last sync of
+    // this instance left, or are read from the disk, once for the whole sync.
+    const known: {
+      max: { level: number; minTXID: bigint; maxTXID: bigint } | null;
+      base: bigint;
+      prev?: { walOffset: number; walSize: number; salt1: number; salt2: number; commit: number };
+    } = this.last ?? { max: await this.maxFile(), base: await this.baseTXID() };
+    const pos = known.max === null || known.max.maxTXID < known.base ? known.base : known.max.maxTXID;
     const txID = pos + 1n;
 
     this.beginRead();
@@ -562,11 +615,23 @@ export class LocalDatabase {
       const lockPg = lockPgno(pageSize);
 
       dbHandle = await open(this.path, 'r');
-      const walBuf = await this.readWalOrEmpty();
 
       // Determine the previous sync state to resume incremental reading.
-      let prev = await this.prevSyncInfo();
+      let prev = await this.prevSyncInfo(known);
       let snapshotting = prev === null;
+
+      // A sync which resumes needs the header of the WAL, the frame before the
+      // point it resumes from, to check that the WAL is still the same one, and
+      // the frames after it: only those are read, at their place in a buffer of
+      // the size of the WAL. Reading it whole would cost more with every write
+      // until the WAL is checkpointed. Whenever the sync cannot resume, the WAL
+      // is read whole, as before.
+      const resumeFrom = prev === null ? 0 : prev.walOffset + prev.walSize;
+      let walBuf =
+        resumeFrom > WALHeaderSize
+          ? await this.readWalFrom(resumeFrom - (WALFrameHeaderSize + pageSize))
+          : await this.readWalOrEmpty();
+      let walPartial = resumeFrom > WALHeaderSize;
 
       let reader: WALReader | null = null;
       let offset = WALHeaderSize;
@@ -579,6 +644,11 @@ export class LocalDatabase {
 
       if (!snapshotting && prev !== null) {
         reader = makeResumeReader(walBuf, prev.walOffset + prev.walSize, prev.salt1, prev.salt2);
+        if (reader === null && walPartial) {
+          // The WAL is not the one the last sync read: everything in it counts.
+          walBuf = await this.readWalOrEmpty();
+          walPartial = false;
+        }
         if (reader === null && (await this.checkpointed(pos, prev))) {
           // The WAL was reset by runCheckpoint() right after the previous sync:
           // the database file holds the state at `pos`, and every frame of the
@@ -634,6 +704,10 @@ export class LocalDatabase {
       const filename = this.ltxPath(0, txID, txID);
       const tmp = `${filename}.tmp`;
 
+      // A snapshot covers the WAL up to its last commit frame, so the next
+      // sync resumes right after it (not after uncommitted frames).
+      const headerWalSize = snapshotting ? (maxOffset > 0 ? maxOffset - WALHeaderSize : 0) : walSize;
+
       const fh = await open(tmp, 'w');
       const sink = new FileSink(fh);
       const enc = new Encoder(sink);
@@ -648,9 +722,7 @@ export class LocalDatabase {
         timestamp: BigInt(Date.now()),
         preApplyChecksum: 0n,
         walOffset: BigInt(offset),
-        // A snapshot covers the WAL up to its last commit frame, so the next
-        // sync resumes right after it (not after uncommitted frames).
-        walSize: BigInt(snapshotting ? (maxOffset > 0 ? maxOffset - WALHeaderSize : 0) : walSize),
+        walSize: BigInt(headerWalSize),
         walSalt1: salt1,
         walSalt2: salt2,
         nodeID: 0n,
@@ -667,6 +739,13 @@ export class LocalDatabase {
 
       await rename(tmp, filename);
 
+      // The file is published: it is the newest one, and its header is where the next sync resumes.
+      this.last = {
+        max: { level: 0, minTXID: txID, maxTXID: txID },
+        base: known.base,
+        prev: { walOffset: offset, walSize: headerWalSize, salt1, salt2, commit: finalCommit },
+      };
+
       const size = (await stat(filename)).size;
       return { level: 0, minTXID: txID, maxTXID: txID, size, createdAt: Date.now() };
       } catch (err) {
@@ -674,6 +753,10 @@ export class LocalDatabase {
         await rm(tmp, { force: true }).catch(() => {});
         throw err;
       }
+    } catch (err) {
+      // A sync which failed may have left anything: the next one reads the local files again.
+      this.last = null;
+      throw err;
     } finally {
       if (dbHandle !== null) await dbHandle.close();
       this.commitRead();
@@ -774,6 +857,8 @@ export class LocalDatabase {
   async snapshot(): Promise<FileInfo | null> {
     await this.assertComplete();
     const pos = await this.pos();
+    // A snapshot adds a local file: the next sync reads the local files again.
+    this.invalidate();
     const maxTXID = pos === 0n ? 1n : pos;
 
     this.beginRead();
@@ -874,6 +959,42 @@ export class LocalDatabase {
   }
 
   /** Reads the WAL file bytes, returning empty if it does not exist. */
+  /**
+   * Reads the header of the WAL and its bytes from `start` on, into a buffer of
+   * the size of the WAL: the bytes in between are left as zeros, and must not
+   * be read. Returns the whole WAL when `start` is within its header, and an
+   * empty buffer when there is no WAL.
+   */
+  private async readWalFrom(start: number): Promise<Uint8Array> {
+    if (start <= WALHeaderSize) return this.readWalOrEmpty();
+    let fh: FileHandle;
+    try {
+      fh = await open(this.walPath(), 'r');
+    } catch {
+      return new Uint8Array(0);
+    }
+    try {
+      const size = (await fh.stat()).size;
+      const buf = new Uint8Array(size);
+      if (size === 0) return buf;
+      await fh.read(buf, 0, Math.min(WALHeaderSize, size), 0);
+      // Shorter than the point to resume from: the WAL was reset, and the caller reads it whole.
+      if (start < size) {
+        let read = start;
+        while (read < size) {
+          const { bytesRead } = await fh.read(buf, read, size - read, read);
+          if (bytesRead === 0) break;
+          read += bytesRead;
+        }
+      }
+      return buf;
+    } catch {
+      return new Uint8Array(0);
+    } finally {
+      await fh.close();
+    }
+  }
+
   private async readWalOrEmpty(): Promise<Uint8Array> {
     try {
       return new Uint8Array(await readFile(this.walPath()));
@@ -883,15 +1004,23 @@ export class LocalDatabase {
   }
 
   /** Decodes the header of the max-TXID local L0 file (or null if none). */
-  private async prevSyncInfo(): Promise<{
+  private async prevSyncInfo(
+    known: {
+      max: { level: number; minTXID: bigint; maxTXID: bigint } | null;
+      base: bigint;
+      prev?: { walOffset: number; walSize: number; salt1: number; salt2: number; commit: number };
+    } | null = this.last,
+  ): Promise<{
     walOffset: number;
     walSize: number;
     salt1: number;
     salt2: number;
     commit: number;
   } | null> {
-    const max = await this.maxFile();
-    const base = await this.baseTXID();
+    // The header of the file the last sync published, without reading it back.
+    if (known?.prev !== undefined) return known.prev;
+    const max = known !== null ? known.max : await this.maxFile();
+    const base = known !== null ? known.base : await this.baseTXID();
     // After a restore the WAL position of the local files, if any, does not
     // describe the restored database. The first frame of the WAL written by
     // the restore does: resuming after it, the next sync is incremental while
@@ -927,6 +1056,7 @@ export class LocalDatabase {
 
   /** Close releases the internal read-only connection. */
   close(): void {
+    this.invalidate();
     if (this.conn !== null) {
       this.conn.close();
       this.conn = null;

@@ -1,0 +1,171 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, readFile, symlink } from 'node:fs/promises';
+import { join } from 'node:path';
+
+import { Decoder } from '../../src/index.ts';
+import { LocalDatabase } from '../../src/db.ts';
+import { createWALDB } from '../helpers/make-db.ts';
+
+/** The header of a local level-0 file, and the number of its pages. */
+async function describe(db: LocalDatabase, txID: bigint) {
+  const dec = new Decoder(new Uint8Array(await readFile(db.ltxPath(0, txID, txID))));
+  dec.decodeHeader();
+  const header = dec.Header();
+  const data = new Uint8Array(header.pageSize);
+  let pages = 0;
+  while (dec.decodePage(data) !== null) pages++;
+  dec.close();
+  return { header, pages };
+}
+
+test('each sync resumes where the one before it ended, whether or not its state was kept', async (t) => {
+  const tdb = createWALDB(['a', 'b', 'c']);
+  const db = await LocalDatabase.open(tdb.path);
+  t.after(() => db.close());
+  t.after(() => tdb.close());
+
+  await db.sync();
+  for (let i = 2n; i <= 12n; i++) {
+    tdb.db.exec(`INSERT INTO t (name) VALUES ('row ${i}')`);
+    // Every third sync reads its state from the local files, as a new instance does
+    if (i % 3n === 0n) db.invalidate();
+    const info = await db.sync();
+    assert.equal(info?.minTXID, i);
+    assert.equal(await db.pos(), i);
+  }
+
+  let end = 0n;
+  for (let i = 1n; i <= 12n; i++) {
+    const { header, pages } = await describe(db, i);
+    if (i > 1n) {
+      assert.equal(header.walOffset, end, `the file ${i} starts where the file ${i - 1n} ended in the WAL`);
+      assert.ok(pages <= 2, `the file ${i} holds the pages of one insert, not a snapshot (${pages})`);
+    }
+    end = header.walOffset + header.walSize;
+  }
+});
+
+test('an instance opened anew continues from the files of the one before it', async (t) => {
+  const tdb = createWALDB(['a', 'b', 'c']);
+  const first = await LocalDatabase.open(tdb.path);
+  t.after(() => tdb.close());
+
+  await first.sync();
+  tdb.db.exec("INSERT INTO t (name) VALUES ('d')");
+  await first.sync();
+  const before = await describe(first, 2n);
+  first.close();
+
+  const second = await LocalDatabase.open(tdb.path);
+  t.after(() => second.close());
+  assert.equal(await second.pos(), 2n);
+
+  tdb.db.exec("INSERT INTO t (name) VALUES ('e')");
+  assert.equal((await second.sync())?.minTXID, 3n);
+  const after = await describe(second, 3n);
+  assert.equal(after.header.walOffset, before.header.walOffset + before.header.walSize);
+  assert.ok(after.pages <= 2);
+});
+
+test('a directory or a link named as an LTX file is not the newest local file', async (t) => {
+  const tdb = createWALDB(['a']);
+  const db = await LocalDatabase.open(tdb.path);
+  t.after(() => db.close());
+  t.after(() => tdb.close());
+
+  await db.sync();
+  await mkdir(join(db.ltxLevelDir(0), '0000000000000063-0000000000000063.ltx'));
+  await symlink(db.ltxPath(0, 1n, 1n), join(db.ltxLevelDir(0), '0000000000000064-0000000000000064.ltx'));
+  db.invalidate();
+
+  assert.equal(await db.pos(), 1n);
+  tdb.db.exec("INSERT INTO t (name) VALUES ('b')");
+  assert.equal((await db.sync())?.minTXID, 2n);
+});
+
+test('a snapshot between two syncs leaves the next one incremental', async (t) => {
+  const tdb = createWALDB(['a', 'b']);
+  const db = await LocalDatabase.open(tdb.path);
+  t.after(() => db.close());
+  t.after(() => tdb.close());
+
+  await db.sync();
+  tdb.db.exec("INSERT INTO t (name) VALUES ('c')");
+  await db.sync();
+  await db.snapshot();
+  assert.equal(await db.pos(), 2n);
+
+  tdb.db.exec("INSERT INTO t (name) VALUES ('d')");
+  assert.equal((await db.sync())?.minTXID, 3n);
+  const { header, pages } = await describe(db, 3n);
+  const previous = await describe(db, 2n);
+  assert.equal(header.walOffset, previous.header.walOffset + previous.header.walSize);
+  assert.ok(pages <= 2);
+});
+
+test('a restore recorded on an instance replaces the position its syncs left', async (t) => {
+  const tdb = createWALDB(['a']);
+  const db = await LocalDatabase.open(tdb.path);
+  t.after(() => db.close());
+  t.after(() => tdb.close());
+
+  await db.sync();
+  tdb.db.exec("INSERT INTO t (name) VALUES ('b')");
+  await db.sync();
+  assert.equal(await db.pos(), 2n);
+
+  await db.recordRestore(10n, null);
+  assert.equal(await db.pos(), 10n);
+
+  // Nothing tells where the restored database stands in the WAL: the next file is a snapshot
+  tdb.db.exec("INSERT INTO t (name) VALUES ('c')");
+  assert.equal((await db.sync())?.minTXID, 11n);
+  assert.equal((await describe(db, 11n)).pages, tdb.pageCount());
+});
+
+test('when the WAL was reset behind its back, a sync reads it whole and writes a snapshot', async (t) => {
+  const tdb = createWALDB(['a', 'b', 'c']);
+  const db = await LocalDatabase.open(tdb.path);
+  t.after(() => db.close());
+  t.after(() => tdb.close());
+
+  // Enough syncs for the next one to resume well inside the WAL
+  await db.sync();
+  for (let i = 0; i < 20; i++) {
+    tdb.db.exec(`INSERT INTO t (name) VALUES ('row ${i}')`);
+    await db.sync();
+  }
+  assert.equal(await db.pos(), 21n);
+
+  // A checkpoint which is not the one of a sync: the WAL starts again, shorter than where the last sync ended
+  tdb.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  tdb.db.exec("INSERT INTO t (name) VALUES ('after the reset')");
+
+  assert.equal((await db.sync())?.minTXID, 22n);
+  assert.equal((await describe(db, 22n)).pages, tdb.pageCount());
+
+  // And the syncs after it are incremental again, in the new WAL
+  tdb.db.exec("INSERT INTO t (name) VALUES ('one more')");
+  assert.equal((await db.sync())?.minTXID, 23n);
+  const last = await describe(db, 23n);
+  const snapshot = await describe(db, 22n);
+  assert.ok(last.pages <= 2);
+  assert.equal(last.header.walOffset, snapshot.header.walOffset + snapshot.header.walSize);
+});
+
+test('a sync with nothing to write keeps the position, and the next write follows it', async (t) => {
+  const tdb = createWALDB(['a']);
+  const db = await LocalDatabase.open(tdb.path);
+  t.after(() => db.close());
+  t.after(() => tdb.close());
+
+  await db.sync();
+  assert.equal(await db.sync(), null);
+  assert.equal(await db.sync(), null);
+  assert.equal(await db.pos(), 1n);
+
+  tdb.db.exec("INSERT INTO t (name) VALUES ('b')");
+  assert.equal((await db.sync())?.minTXID, 2n);
+  assert.ok((await describe(db, 2n)).pages <= 2);
+});
