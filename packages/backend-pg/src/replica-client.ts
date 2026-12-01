@@ -71,6 +71,57 @@ export interface PgReplicaClientOptions {
   max?: number;
 }
 
+/** A file of {@link PgReplicaClient.writeLtxFiles}: where it goes, and its bytes. */
+export interface PgWriteLtxFile {
+  /** The client of the replica the file belongs to: its prefix and its generation are used. */
+  client: PgReplicaClient;
+  level: number;
+  minTXID: bigint;
+  maxTXID: bigint;
+  /** The whole file. */
+  body: Uint8Array;
+}
+
+/** The outcome of one file of {@link PgReplicaClient.writeLtxFiles}. */
+export type PgWriteLtxFileResult = { info: FileInfo; error?: undefined } | { info?: undefined; error: Error };
+
+/**
+ * Thrown by {@link PgReplicaClient.writeLtxFiles} when the whole call fails.
+ * `outcome` tells what is known of the transaction: `rolled-back` when none of
+ * the files was written, and `unknown` when that could not be told, i.e. the
+ * connection was lost while the transaction committed and could not be used
+ * to look. With `unknown`, the files may all be stored: check before writing
+ * them again.
+ */
+export class PgWriteLtxFilesError extends Error {
+  readonly outcome: 'rolled-back' | 'unknown';
+
+  constructor(outcome: 'rolled-back' | 'unknown', cause: unknown) {
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    super(
+      outcome === 'rolled-back'
+        ? `write ltx files: none of the files was written: ${reason}`
+        : `write ltx files: whether the files were written is not known: ${reason}`,
+      { cause },
+    );
+    this.name = 'PgWriteLtxFilesError';
+    this.outcome = outcome;
+  }
+}
+
+/** A row of the files table which {@link PgReplicaClient.writeLtxFiles} writes. */
+interface BatchFileRow {
+  prefix: string;
+  level: number;
+  min_txid: string;
+  max_txid: string;
+  size: number;
+  created_at: Date;
+}
+
+/** Rows of one `INSERT` of {@link PgReplicaClient.writeLtxFiles}: well below the parameters a statement can take. */
+const BatchInsertRows = 1000;
+
 /** Configuration for {@link PgReplicaClient.deletePrefix}. */
 export interface PgDeletePrefixOptions {
   /**
@@ -517,6 +568,160 @@ export class PgReplicaClient implements ReplicaClient {
       if (err instanceof ErrGenerationSuperseded) throw err;
       throw new LTXError('write', path, level, minTXID, maxTXID, err);
     }
+  }
+
+  /**
+   * Writes several LTX files, of one replica or of several, in one
+   * transaction: one commit for all of them, where {@link writeLtxFile} pays
+   * one for each. It is meant for many small files which are ready at the same
+   * time, e.g. those of many databases replicated to the same tables.
+   *
+   * The clients of the files must share their connection, schema, table prefix
+   * and chunk size. The files of a replica are written in the order they are
+   * given.
+   *
+   * Fencing is checked for each replica, as {@link writeLtxFile} does: the
+   * generation rows of the replicas are locked (`FOR SHARE`) first, and the
+   * files of a replica whose registered generation is above the one of its
+   * client are left out, with {@link ErrGenerationSuperseded} as their result.
+   * A file too short to hold a header is left out too, **and so is every later
+   * file of its replica**: a replica never gets a file whose predecessor in
+   * the call was not written, which would leave a hole in its history. The
+   * files of the other replicas are written all the same.
+   *
+   * Returns one result for each file, in order: its `info`, or the `error`
+   * which left it out.
+   *
+   * Any other failure rejects the whole call with {@link PgWriteLtxFilesError}.
+   * When the transaction failed, e.g. for a file which exists already, its
+   * `outcome` is `rolled-back`: nothing was written, write the files one by
+   * one. A failure can also come after the commit, when the connection is lost
+   * before its answer: the call then looks for the files. If they are all
+   * stored, with their sizes and timestamps, it returns as if it had
+   * succeeded; if it cannot look, the `outcome` is `unknown`.
+   */
+  static async writeLtxFiles(files: readonly PgWriteLtxFile[]): Promise<PgWriteLtxFileResult[]> {
+    if (files.length === 0) return [];
+
+    const first = files[0].client;
+    for (const { client } of files) {
+      if (
+        client.sql !== first.sql ||
+        client.schema !== first.schema ||
+        client.tablePrefix !== first.tablePrefix ||
+        client.chunkSize !== first.chunkSize
+      ) {
+        throw new InvalidArgumentError(
+          'pg replica client: the files of a batch must use the same connection, schema, table prefix and chunk size',
+        );
+      }
+    }
+    await first.init();
+
+    const results: (PgWriteLtxFileResult | null)[] = files.map(() => null);
+    const timestamps: number[] = [];
+    // The replicas which had a file left out: their later files are left out too.
+    const broken = new Set<string>();
+    for (let i = 0; i < files.length; i++) {
+      const { client, body } = files[i];
+      if (broken.has(client.prefix)) {
+        results[i] = { error: new InvalidArgumentError('write ltx file: an earlier file of the replica was not written') };
+        timestamps.push(0);
+      } else if (body.length < HeaderSize) {
+        results[i] = { error: new InvalidArgumentError('write ltx file: input too short to contain a header') };
+        broken.add(client.prefix);
+        timestamps.push(0);
+      } else {
+        timestamps.push(Number(unmarshalHeader(body.subarray(0, HeaderSize)).timestamp));
+      }
+    }
+
+    const sql = first.sql;
+    const chunkSize = first.chunkSize;
+    // What the transaction stored, once its statements are done: a failure after that is one of the commit.
+    let written: BatchFileRow[] | null = null;
+
+    try {
+      await sql.begin(async (tx) => {
+        // The fenced replicas: their generation rows stay locked until the commit.
+        const fenced = [...new Set(files.filter((f) => f.client.generation !== null).map((f) => f.client.prefix))];
+        const stored = new Map<string, bigint>();
+        if (fenced.length > 0) {
+          const rows = await tx`
+            SELECT prefix, generation FROM ${sql(first.generationsTable())}
+            WHERE prefix IN ${sql(fenced)} ORDER BY prefix FOR SHARE
+          `;
+          for (const row of rows) stored.set(row.prefix, BigInt(row.generation));
+        }
+
+        const chunks: { prefix: string; level: number; min_txid: string; max_txid: string; seq: number; data: Uint8Array }[] = [];
+        const metadata: BatchFileRow[] = [];
+
+        for (let i = 0; i < files.length; i++) {
+          if (results[i] !== null) continue;
+          const { client, level, minTXID, maxTXID, body } = files[i];
+          const registered = stored.get(client.prefix);
+          if (client.generation !== null && registered !== undefined && registered > client.generation) {
+            results[i] = { error: new ErrGenerationSuperseded(registered) };
+            continue;
+          }
+
+          const key = { prefix: client.prefix, level, min_txid: txid(minTXID), max_txid: txid(maxTXID) };
+          for (let offset = 0, seq = 0; offset < body.length; offset += chunkSize, seq++) {
+            chunks.push({ ...key, seq, data: body.subarray(offset, Math.min(offset + chunkSize, body.length)) });
+          }
+          metadata.push({ ...key, size: body.length, created_at: new Date(timestamps[i]) });
+          results[i] = { info: { level, minTXID, maxTXID, size: body.length, createdAt: timestamps[i] } };
+        }
+
+        for (let i = 0; i < chunks.length; i += BatchInsertRows) {
+          await tx`
+            INSERT INTO ${sql(first.chunksTable())}
+            ${sql(chunks.slice(i, i + BatchInsertRows), 'prefix', 'level', 'min_txid', 'max_txid', 'seq', 'data')}
+          `;
+        }
+        for (let i = 0; i < metadata.length; i += BatchInsertRows) {
+          await tx`
+            INSERT INTO ${sql(first.filesTable())}
+            ${sql(metadata.slice(i, i + BatchInsertRows), 'prefix', 'level', 'min_txid', 'max_txid', 'size', 'created_at')}
+          `;
+        }
+        written = metadata;
+      });
+    } catch (err) {
+      // A statement failed: the transaction was rolled back, and nothing is stored.
+      if (written === null) {
+        throw new PgWriteLtxFilesError('rolled-back', err);
+      }
+
+      // The commit failed, or its answer was lost: whether the files are stored is read back.
+      let stored: number;
+      try {
+        stored = await first.countStored(written);
+      } catch {
+        throw new PgWriteLtxFilesError('unknown', err);
+      }
+      if (stored !== (written as BatchFileRow[]).length) {
+        throw new PgWriteLtxFilesError('rolled-back', err);
+      }
+    }
+
+    return results as PgWriteLtxFileResult[];
+  }
+
+  /** How many of these files are stored, with the same size and timestamp. */
+  private async countStored(files: readonly BatchFileRow[]): Promise<number> {
+    let stored = 0;
+    for (const file of files) {
+      const rows = await this.sql`
+        SELECT 1 FROM ${this.sql(this.filesTable())}
+        WHERE prefix = ${file.prefix} AND level = ${file.level}
+          AND min_txid = ${file.min_txid} AND max_txid = ${file.max_txid}
+          AND size = ${file.size} AND created_at = ${file.created_at}
+      `;
+      stored += rows.length;
+    }
+    return stored;
   }
 
   /**
