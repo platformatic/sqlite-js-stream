@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { copyFile, mkdir, readdir, readFile, rm, symlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -252,6 +253,56 @@ test('an instance does not write a TXID again once the retention removed its fil
   tdb.db.exec("INSERT INTO t (name) VALUES ('d')");
   assert.equal((await a.sync())?.minTXID, 4n);
   assert.deepEqual((await a.l0Files()).map((file) => file.minTXID), [1n, 3n, 4n]);
+});
+
+test('the syncs of two instances on the same database run one at a time', async (t) => {
+  const tdb = createWALDB(['a']);
+  // Each sync holds a read transaction from after it picked its TXID to after it published it: none may overlap
+  let reading = 0;
+  let overlapped = false;
+  const openReader = (path: string) => {
+    const conn = new DatabaseSync(path, { readOnly: true });
+    return {
+      exec(sql: string) {
+        if (sql === 'BEGIN') overlapped ||= ++reading > 1;
+        if (sql === 'COMMIT' || sql === 'ROLLBACK') reading--;
+        conn.exec(sql);
+      },
+      prepare: (sql: string) => conn.prepare(sql),
+      close: () => conn.close(),
+    };
+  };
+  const a = await LocalDatabase.open(tdb.path, openReader);
+  const b = await LocalDatabase.open(tdb.path, openReader);
+  t.after(() => a.close());
+  t.after(() => b.close());
+  t.after(() => tdb.close());
+
+  await a.sync();
+
+  for (let round = 0; round < 10; round++) {
+    tdb.db.exec(`INSERT INTO t (name) VALUES ('round ${round}')`);
+    const first = a.sync();
+    // While the first one is on its way: two syncs of the other instance, then what the retention does to a file
+    const others = (async () => {
+      const one = await b.sync();
+      tdb.db.exec(`INSERT INTO t (name) VALUES ('more ${round}')`);
+      const two = await b.sync();
+      if (one !== null) await rm(b.ltxPath(0, one.minTXID, one.maxTXID), { force: true });
+      b.invalidate();
+      return [one, two];
+    })();
+
+    const written = [await first, ...(await others)].filter((info) => info !== null);
+    assert.equal(new Set(written.map((info) => info!.minTXID)).size, written.length, 'no TXID was written twice');
+
+    // The position is the newest file which is there, for both
+    const newest = (await a.l0Files()).at(-1)!.maxTXID;
+    assert.equal(await a.pos(), newest);
+    assert.equal(await b.pos(), newest);
+  }
+
+  assert.equal(overlapped, false, 'two syncs ran at the same time');
 });
 
 test('two paths to the same database are one local cache', async (t) => {

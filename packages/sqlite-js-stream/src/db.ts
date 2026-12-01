@@ -306,6 +306,29 @@ async function levelZeroChange(dir: string): Promise<bigint> {
 /** The state of the local files of each database, by the path of its local cache. */
 const syncStates = new Map<string, SyncState>();
 
+/** The last sync or snapshot of each local cache which runs or waits, see {@link exclusive}. */
+const syncQueues = new Map<string, Promise<void>>();
+
+/**
+ * Runs `fn` once the syncs and the snapshots of the same local cache which
+ * were asked for before it are done. A sync picks its TXID from the local
+ * files and publishes it some awaits later: another instance which synced in
+ * between, with the retention removing its file, would leave the name free
+ * for a TXID which is not the newest anymore.
+ */
+function exclusive<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const run = (syncQueues.get(key) ?? Promise.resolve()).then(fn);
+  const done = run.then(
+    () => {},
+    () => {},
+  );
+  syncQueues.set(key, done);
+  void done.then(() => {
+    if (syncQueues.get(key) === done) syncQueues.delete(key);
+  });
+  return run;
+}
+
 export class LocalDatabase {
   readonly path: string;
   readonly metaPath: string;
@@ -656,13 +679,18 @@ export class LocalDatabase {
    * published the next TXID since this one last read its position, which it
    * keeps in memory: the sync then reads the local files again and writes the
    * TXID which follows them.
+   *
+   * The syncs and the snapshots of the instances of a process on the same
+   * database run one at a time, from the choice of a TXID to its publication.
    */
-  async sync(): Promise<FileInfo | null> {
-    const first = await this.syncOnce();
-    if (first !== 'taken') return first;
-    const second = await this.syncOnce();
-    if (second !== 'taken') return second;
-    throw new DatabaseError('sync: the local LTX files are written by another instance at the same time');
+  sync(): Promise<FileInfo | null> {
+    return exclusive(this.stateKey, async () => {
+      const first = await this.syncOnce();
+      if (first !== 'taken') return first;
+      const second = await this.syncOnce();
+      if (second !== 'taken') return second;
+      throw new DatabaseError('sync: the local LTX files are written by another thread or process at the same time');
+    });
   }
 
   /** One attempt of a sync: `taken` when the TXID it was to write is there already. */
@@ -936,7 +964,11 @@ export class LocalDatabase {
    * MinTXID=1 and MaxTXID equal to the current local position. Returns null if
    * a snapshot would cover no data (empty database).
    */
-  async snapshot(): Promise<FileInfo | null> {
+  snapshot(): Promise<FileInfo | null> {
+    return exclusive(this.stateKey, () => this.snapshotNow());
+  }
+
+  private async snapshotNow(): Promise<FileInfo | null> {
     await this.assertComplete();
     const pos = await this.pos();
     // A snapshot adds a local file: the next sync reads the local files again.
