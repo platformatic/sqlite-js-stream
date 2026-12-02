@@ -18,6 +18,9 @@ export {
   type S3ClientLike,
   type S3DeletePrefixOptions,
   type S3ReplicaClientOptions,
+  type S3WriteLtxFile,
+  type S3WriteLtxFileResult,
+  type S3WriteLtxFilesOptions,
 } from './replica-client.ts';
 
 export { S3Leaser } from './leaser.ts';

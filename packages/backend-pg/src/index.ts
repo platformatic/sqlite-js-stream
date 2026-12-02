@@ -10,10 +10,13 @@
 export {
   DefaultChunkSize,
   PgReplicaClient,
+  PgWriteLtxFilesError,
   newReplicaClientFromURL,
   ReplicaClientType,
   type PgDeletePrefixOptions,
   type PgReplicaClientOptions,
+  type PgWriteLtxFile,
+  type PgWriteLtxFileResult,
 } from './replica-client.ts';
 
 export { PgLeaser, type PgLeaserOptions } from './leaser.ts';

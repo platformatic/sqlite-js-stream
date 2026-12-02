@@ -52,6 +52,7 @@ import {
   DefaultLeasePath,
   ErrGenerationSuperseded,
   HeaderSize,
+  InvalidArgumentError,
   LTXError,
   SnapshotLevel,
   formatFilename,
@@ -77,6 +78,26 @@ export const ReplicaClientType = 's3';
  */
 export interface S3ClientLike {
   send(command: any): Promise<any>;
+}
+
+/** A file of {@link S3ReplicaClient.writeLtxFiles}: where it goes, and its bytes. */
+export interface S3WriteLtxFile {
+  /** The client of the replica the file belongs to: its bucket, its prefix and its generation are used. */
+  client: S3ReplicaClient;
+  level: number;
+  minTXID: bigint;
+  maxTXID: bigint;
+  /** The whole file. */
+  body: Uint8Array;
+}
+
+/** The outcome of one file of {@link S3ReplicaClient.writeLtxFiles}. */
+export type S3WriteLtxFileResult = { info: FileInfo; error?: undefined } | { info?: undefined; error: Error };
+
+/** Options of {@link S3ReplicaClient.writeLtxFiles}. */
+export interface S3WriteLtxFilesOptions {
+  /** How many replicas are written at the same time. Defaults to 16. */
+  concurrency?: number;
 }
 
 /** Configuration for {@link S3ReplicaClient}. */
@@ -393,12 +414,27 @@ export class S3ReplicaClient implements ReplicaClient {
    * Fails with {@link ErrGenerationSuperseded} if a generation higher than this
    * client's is registered. A no-op when fencing is disabled.
    */
-  private async assertGeneration(): Promise<void> {
-    if (this.generation === null) return;
-    if (this.supersededBy !== null) throw new ErrGenerationSuperseded(this.supersededBy);
+  private assertGeneration(): Promise<void> {
+    return this.assertGenerationOf(this.generation);
+  }
+
+  /**
+   * Fails with {@link ErrGenerationSuperseded} if a generation higher than
+   * `generation` is registered: the one a file was written under, which stays
+   * the same from the moment the file was handed over to its acknowledgement.
+   * The client may register another generation meanwhile, also while this
+   * reads the replica, and that one tells nothing of the file.
+   */
+  private async assertGenerationOf(generation: bigint | null): Promise<void> {
+    if (generation === null) return;
+    if (this.generation === generation && this.supersededBy !== null) {
+      throw new ErrGenerationSuperseded(this.supersededBy);
+    }
     const cur = await this.readGenerationObject();
-    if (cur !== null && cur.state.generation > this.generation) {
-      throw this.superseded(cur.state.generation);
+    if (cur !== null && cur.state.generation > generation) {
+      // Only a client which is still under that generation is superseded from now on.
+      if (this.generation === generation) throw this.superseded(cur.state.generation);
+      throw new ErrGenerationSuperseded(cur.state.generation);
     }
   }
 
@@ -576,7 +612,135 @@ export class S3ReplicaClient implements ReplicaClient {
     }
   }
 
+  /**
+   * Writes the files of several replicas in one call. S3 has no transaction
+   * to write them in: the replicas are written at the same time, `concurrency`
+   * of them at once, and the files of a replica one after the other, in the
+   * order of the call. What the call saves is the look at the generation
+   * after each file: a fenced replica is checked once, after the last of its
+   * files landed, which acknowledges them all.
+   *
+   * Returns one result for each file, in order: its `info`, or the `error`
+   * which left it out. **A file which is not written takes every later file
+   * of its replica with it**, whichever client they come from: a replica
+   * never gets a file whose predecessor in the call was not written, which
+   * would leave a hole in its history. The files of the other replicas are
+   * written all the same. When the generation of a replica is found
+   * superseded after its files landed, they all get
+   * {@link ErrGenerationSuperseded}: they are in the bucket, hidden from the
+   * restores by the fence of the newer generation.
+   *
+   * The files of a call use the same S3 client, and the files of a replica
+   * are written under one generation: the call rejects otherwise, before it
+   * writes anything. A client which registers another generation while the
+   * call runs has its later files left out. The call rejects for no file:
+   * unlike its Postgres counterpart, there is nothing to roll back, and each
+   * file has its own outcome. As with
+   * {@link writeLtxFile}, a fenced file which exists already is kept when
+   * it is part of the replica, and a file written without fencing replaces
+   * the one which was there.
+   */
+  static async writeLtxFiles(
+    files: readonly S3WriteLtxFile[],
+    opts: S3WriteLtxFilesOptions = {},
+  ): Promise<S3WriteLtxFileResult[]> {
+    const concurrency = opts.concurrency ?? 16;
+    if (!Number.isInteger(concurrency) || concurrency < 1) {
+      throw new InvalidArgumentError('S3 replica client: the concurrency of writeLtxFiles must be a positive integer');
+    }
+    const results: S3WriteLtxFileResult[] = new Array(files.length);
+    if (files.length === 0) return results;
+
+    // The files of each replica, in the order of the call. A replica is a prefix of a bucket: the store is the
+    // same for all, which is the only way to tell that two clients write the same replica.
+    // The generation of each replica is the one its client has now: it stays the one of its files until they are
+    // acknowledged, whatever the client registers while they wait for their turn or are written.
+    const store = files[0].client.client;
+    const byName = new Map<string, { generation: bigint | null; indexes: number[] }>();
+    for (let i = 0; i < files.length; i++) {
+      const { client } = files[i];
+      if (client.client !== store) {
+        throw new InvalidArgumentError('S3 replica client: the files of a call must use the same S3 client');
+      }
+      const name = `${client.bucket}\u0000${client.prefix}`;
+      const replica = byName.get(name);
+      if (replica === undefined) {
+        byName.set(name, { generation: client.generation, indexes: [i] });
+      } else {
+        // A file written under a generation is only acknowledged with the ones before it: under two generations,
+        // the later files could be acknowledged while the earlier ones are hidden by a fence.
+        if (client.generation !== replica.generation) {
+          throw new InvalidArgumentError('S3 replica client: the files of a replica must be written under one generation');
+        }
+        replica.indexes.push(i);
+      }
+    }
+    const replicas = [...byName.values()];
+
+    const writeReplica = async ({ generation, indexes }: { generation: bigint | null; indexes: number[] }): Promise<void> => {
+      let failed = false;
+      const first = files[indexes[0]].client;
+      // The files which were written, all under `generation`.
+      const written: number[] = [];
+      for (const i of indexes) {
+        const { client, level, minTXID, maxTXID, body } = files[i];
+        if (failed) {
+          results[i] = { error: new InvalidArgumentError('write ltx file: an earlier file of the replica was not written') };
+          continue;
+        }
+        // The client registered another generation since the call began: the file would be written under it, as
+        // one of the new owner.
+        if (client.generation !== generation) {
+          results[i] = { error: new InvalidArgumentError('write ltx file: the generation of the replica changed during the call') };
+          failed = true;
+          continue;
+        }
+        try {
+          const info = await client.writeFile({ level, minTXID, maxTXID }, [body], false);
+          results[i] = { info };
+          written.push(i);
+        } catch (err) {
+          results[i] = { error: err instanceof Error ? err : new Error(String(err)) };
+          failed = true;
+        }
+      }
+      // The files are only acknowledged if the generation they were written under is still the latest after they
+      // landed: one look at the replica tells it for all of them.
+      if (generation !== null && written.length > 0) {
+        try {
+          await first.assertGenerationOf(generation);
+        } catch (err) {
+          const error = err instanceof Error ? err : new Error(String(err));
+          for (const i of written) results[i] = { error };
+        }
+      }
+    };
+
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < replicas.length) await writeReplica(replicas[next++]);
+    };
+    const workers: Promise<void>[] = [];
+    for (let i = 0; i < Math.min(concurrency, replicas.length); i++) workers.push(worker());
+    await Promise.all(workers);
+
+    return results;
+  }
+
   async writeLtxFile(opts: WriteLTXFileOptions, body: AsyncIterable<Uint8Array | string>): Promise<FileInfo> {
+    return this.writeFile(opts, body, true);
+  }
+
+  /**
+   * Writes a file. With `acknowledge`, a fenced write is followed by the look
+   * at the generation which acknowledges it; without, that look is for the
+   * caller to take, once, after the last of the files it writes.
+   */
+  private async writeFile(
+    opts: WriteLTXFileOptions,
+    body: AsyncIterable<Uint8Array | string> | Iterable<Uint8Array | string>,
+    acknowledge: boolean,
+  ): Promise<FileInfo> {
     const key = this.fileKey(opts.level, opts.minTXID, opts.maxTXID);
     const generation = this.generation;
     if (generation !== null && this.supersededBy !== null) {
@@ -718,7 +882,7 @@ export class S3ReplicaClient implements ReplicaClient {
 
       // The upload is only acknowledged if this generation is still the latest
       // after it landed: any generation registered later then sees the file.
-      await this.assertGeneration();
+      if (acknowledge) await this.assertGenerationOf(generation);
       return existing ?? info;
     } catch (err) {
       if (err instanceof ErrGenerationSuperseded) throw err;
