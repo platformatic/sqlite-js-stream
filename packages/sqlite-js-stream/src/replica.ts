@@ -346,6 +346,7 @@ export class Replica {
   private logger: Logger;
   private posValue: bigint | null = null;
   private db: LocalDatabase | null = null;
+  private opening: Promise<LocalDatabase> | null = null;
   private compactionLevelsValue: CompactionLevels = defaultCompactionLevels();
   private leaserValue: Leaser | null = null;
   private leasePrimary = true;
@@ -460,15 +461,23 @@ export class Replica {
    * missing page then fails, where it would return zeros otherwise.
    */
   private async localDb(): Promise<LocalDatabase> {
-    if (this.db === null) {
-      const vfs = this.paged !== null ? this.pagedVfs : null;
-      const openReader: OpenReader | undefined =
-        this.openReader ?? (vfs !== null ? (path) => new DatabaseSync(vfs.databaseUri(path), { readOnly: true }) : undefined);
-      this.db = await LocalDatabase.open(this.path, openReader);
-      const paged = this.paged;
-      if (paged !== null) this.db.setPageLoader((pgno) => paged.load(pgno));
-    }
-    return this.db;
+    if (this.db !== null) return this.db;
+    // Calls which overlap while it opens get the same instance: the local files are for one instance to write.
+    this.opening ??= this.openLocal().finally(() => {
+      this.opening = null;
+    });
+    return this.opening;
+  }
+
+  private async openLocal(): Promise<LocalDatabase> {
+    const vfs = this.paged !== null ? this.pagedVfs : null;
+    const openReader: OpenReader | undefined =
+      this.openReader ?? (vfs !== null ? (path) => new DatabaseSync(vfs.databaseUri(path), { readOnly: true }) : undefined);
+    const db = await LocalDatabase.open(this.path, openReader);
+    const paged = this.paged;
+    if (paged !== null) db.setPageLoader((pgno) => paged.load(pgno));
+    this.db = db;
+    return db;
   }
 
   /** Pos returns the current replicated position (max level-0 maxTXID). */
@@ -516,7 +525,9 @@ export class Replica {
     await this.client.init();
     const db = await this.localDb();
     const info = await db.sync();
-    const dbPos = await db.pos();
+    // A file which was just written is the newest one: the local position is
+    // not read again from the local files.
+    const dbPos = info !== null ? info.maxTXID : await db.pos();
     const remotePos = await this.pos();
 
     // Local TXIDs the replica already has would never be uploaded.
@@ -1369,6 +1380,8 @@ export class Replica {
     const cleanup: Array<{ destroy?: () => void }> = [];
     const readers: StreamLtxReader[] = [];
     const db = await this.localDb();
+    // A compacted file joins the local ones: the next sync reads them again.
+    db.invalidate();
     const outPath = db.ltxPath(dstLevel, minTXID, maxTXID);
     const tmpPath = `${outPath}.tmp`;
     await mkdir(nodePath.dirname(outPath), { recursive: true });
@@ -1612,6 +1625,8 @@ export class Replica {
       const p = db.ltxPath(f.level, f.minTXID, f.maxTXID);
       await rm(p, { force: true }).catch(() => {});
     }
+    // Local files are gone: the next sync reads the ones which are left.
+    db.invalidate();
     return files;
   }
 
