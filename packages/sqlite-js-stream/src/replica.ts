@@ -494,6 +494,8 @@ export class Replica {
    * position must be derived from every level (and any snapshot).
    */
   async calcPos(): Promise<bigint> {
+    // A client which computes it more cheaply than a listing of each level.
+    if (this.client.maxTXID !== undefined) return this.client.maxTXID();
     let max = 0n;
     for (let level = 0; level <= SnapshotLevel; level++) {
       for await (const info of this.client.ltxFiles({ level, seek: 0n, useMetadata: false })) {
