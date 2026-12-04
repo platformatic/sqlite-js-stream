@@ -263,6 +263,28 @@ function decodeGenerationState(data: Uint8Array): GenerationState {
   };
 }
 
+/** Scans of the levels which a change of the generation object may interrupt before they are listed one by one. */
+const SCAN_ATTEMPTS = 3;
+
+/**
+ * Whether two reads of the generation object returned the same object: by
+ * ETag, or by content when the store returned none.
+ */
+function sameGenerationObject(
+  a: { state: GenerationState; etag: string } | null,
+  b: { state: GenerationState; etag: string } | null,
+): boolean {
+  if (a === null || b === null) return a === b;
+  if (a.etag !== '' && b.etag !== '') return a.etag === b.etag;
+  if (a.state.generation !== b.state.generation || a.state.fences.length !== b.state.fences.length) return false;
+  for (let i = 0; i < a.state.fences.length; i++) {
+    const x = a.state.fences[i];
+    const y = b.state.fences[i];
+    if (x.generation !== y.generation || x.txid !== y.txid) return false;
+  }
+  return true;
+}
+
 /** Runs `fn` over `items` with at most `limit` calls in flight, preserving order. */
 async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const out = new Array<R>(items.length);
@@ -312,6 +334,10 @@ export class S3ReplicaClient implements ReplicaClient {
   private supersededBy: bigint | null = null;
   /** Generation of listed objects, keyed by `key` + ETag (objects are immutable). */
   private readonly objectGenerations = new Map<string, bigint>();
+  /** Whether the bucket check of {@link init} succeeded. */
+  private bucketChecked = false;
+  /** The bucket check in flight, shared by the calls which overlap it. */
+  private bucketCheck: Promise<void> | null = null;
 
   constructor(opts: S3ReplicaClientOptions) {
     if (!opts.bucket) {
@@ -327,10 +353,23 @@ export class S3ReplicaClient implements ReplicaClient {
     return ReplicaClientType;
   }
 
-  /** Best-effort connectivity check; real I/O errors surface on first use. */
+  /**
+   * Best-effort connectivity check; real I/O errors surface on first use. The
+   * bucket is checked once per client: calls which overlap share one check,
+   * and a check that failed is not remembered, so the next call checks again.
+   */
   async init(): Promise<void> {
+    if (this.bucketChecked) return;
+    this.bucketCheck ??= this.checkBucket().finally(() => {
+      this.bucketCheck = null;
+    });
+    await this.bucketCheck;
+  }
+
+  private async checkBucket(): Promise<void> {
     try {
       await this.client.send(new HeadBucketCommand({ Bucket: this.bucket }));
+      this.bucketChecked = true;
     } catch (err) {
       this.logger.debug('s3 head bucket failed', err);
     }
@@ -469,12 +508,10 @@ export class S3ReplicaClient implements ReplicaClient {
 
     // 2. Read the latest TXID of the replica. Files of lower generations that
     //    land from now on and end above it are not part of the replica.
-    let txid = 0n;
-    for (let level = 0; level <= SnapshotLevel; level++) {
-      for await (const info of this.ltxFiles({ level, seek: 0n, useMetadata: false })) {
-        if (info.maxTXID > txid) txid = info.maxTXID;
-      }
-    }
+    //    The fences are read once for the scan, after the registration: step 3
+    //    looks at the generation object again before it records the fence.
+    const fences = (await this.readGenerationObject())?.state.fences ?? [];
+    const txid = await this.maxVisibleTXID(fences);
 
     // 3. Record the fence, unless a higher generation registered meanwhile.
     for (let attempt = 0; ; attempt++) {
@@ -523,8 +560,56 @@ export class S3ReplicaClient implements ReplicaClient {
    * per key and ETag), and those written by a superseded writer are skipped.
    */
   async *ltxFiles(opts: LTXFilesOptions): AsyncIterable<FileInfo> {
-    const prefix = this.levelPrefix(opts.level);
     const fences = (await this.readGenerationObject())?.state.fences ?? [];
+    yield* this.listLevel(opts, fences);
+  }
+
+  /**
+   * Returns the highest TXID among the LTX files visible on the replica,
+   * across all levels (0 when it has none). The files it counted were all
+   * visible under one generation object that did not change while they were
+   * listed: the object is read before the first level and again after the
+   * last one, and when it changed meanwhile (a generation registered, a fence
+   * recorded) the TXID is discarded and the levels are scanned again. After
+   * {@link SCAN_ATTEMPTS} scans which a change interrupted, the fences are
+   * read for each level, as {@link ltxFiles} does. Only the highest TXID is
+   * kept while it lists, never the files, and nothing is kept afterwards.
+   */
+  async maxTXID(): Promise<bigint> {
+    for (let attempt = 0; attempt < SCAN_ATTEMPTS; attempt++) {
+      const before = await this.readGenerationObject();
+      const txid = await this.maxVisibleTXID(before?.state.fences ?? []);
+      const after = await this.readGenerationObject();
+      if (sameGenerationObject(before, after)) return txid;
+      this.logger.debug('generation object changed during a scan of the levels', { attempt });
+    }
+    let txid = 0n;
+    for (let level = 0; level <= SnapshotLevel; level++) {
+      for await (const info of this.ltxFiles({ level, seek: 0n, useMetadata: false })) {
+        if (info.maxTXID > txid) txid = info.maxTXID;
+      }
+    }
+    return txid;
+  }
+
+  /**
+   * Returns the highest TXID among the files of all the levels which `fences`
+   * leave visible, with no look at the generation object: the caller reads
+   * it, and checks it again before it relies on the result.
+   */
+  private async maxVisibleTXID(fences: readonly GenerationFence[]): Promise<bigint> {
+    let txid = 0n;
+    for (let level = 0; level <= SnapshotLevel; level++) {
+      for await (const info of this.listLevel({ level, seek: 0n, useMetadata: false }, fences)) {
+        if (info.maxTXID > txid) txid = info.maxTXID;
+      }
+    }
+    return txid;
+  }
+
+  /** Lists the LTX files of a level which `fences` leave visible. */
+  private async *listLevel(opts: LTXFilesOptions, fences: readonly GenerationFence[]): AsyncIterable<FileInfo> {
+    const prefix = this.levelPrefix(opts.level);
     let lowestFence: bigint | null = null;
     for (const f of fences) {
       if (lowestFence === null || f.txid < lowestFence) lowestFence = f.txid;

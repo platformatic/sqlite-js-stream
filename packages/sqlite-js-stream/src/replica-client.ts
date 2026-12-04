@@ -48,6 +48,16 @@ export interface ReplicaClient {
    */
   ltxFiles(opts: LTXFilesOptions): AsyncIterable<FileInfo>;
   /**
+   * Optional. Returns the highest TXID among the LTX files visible on the
+   * replica, across all levels (0 when it has none). A backend implements it
+   * when it can compute it more cheaply than a listing of each level, and
+   * must guarantee that the files it counted were all visible under one
+   * unchanged state of the replica. {@link Replica.calcPos} uses it when the
+   * client has it, and lists each level with {@link ReplicaClient.ltxFiles}
+   * otherwise.
+   */
+  maxTXID?(): Promise<TXID>;
+  /**
    * openLtxFile returns a reader over an LTX file range. If size is 0 the range
    * extends to the end of the file. Throws if the file does not exist.
    */
