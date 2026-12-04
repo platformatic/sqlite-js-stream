@@ -385,7 +385,23 @@ writes (`If-None-Match: *`, `If-Match: <etag>`) and S3's strong read-after-write
   `generation.json` and fails with `ErrGenerationSuperseded` if a higher generation is registered.
 - **Listing:** a file of generation `h` (0 without `ltx-generation`) ending at `maxTXID` is part of
   the replica unless a fence `(g, T)` has `g > h` and `maxTXID > T`. Only files ending above the
-  lowest fence need their generation (`HeadObject`, cached per key and ETag).
+  lowest fence need their generation (`HeadObject`, cached per key and ETag, by each client: an
+  object replaced with the same bytes keeps its ETag, so the cache is not shared between clients).
+- **Scans of all the levels** (`maxTXID()`, step 2 of a registration, `ltxFilesAbove()`) list the
+  `ltx/` prefix once, page by page, with the fences read once before. `maxTXID()` and
+  `ltxFilesAbove()` read `generation.json` again afterwards and start over if it changed, up to 5
+  times, then fail with `ErrReplicaChanging`: there is no unchecked listing to fall back to, the
+  caller retries (`follow()` at its next poll). A registration looks at it again in step 3. The position only needs a maximum: in each page, the
+  files above the running maximum are checked from the highest TXID down until one is visible, so
+  the others are never asked for their generation. Those generations are always read from the
+  store: the TXID becomes a fence, or the position a writer starts from, and the cache can be wrong
+  in both directions (a hidden file replaced by a newer writer with the same bytes; a visible file
+  deleted, then written again with the same bytes by an older one). The listings use the cache
+  only for a generation which leaves the file visible, and read again one which hides it: the
+  first case is the one a replacement produces. `ltxFilesAbove({ after })` drops the files
+  ending at or below `after` before asking. `registerGeneration()` resolves with the TXID of its
+  scan when `generation.json` was the same before and after it: the fence it just recorded, or,
+  for a generation registered before, the position `maxTXID()` would return.
 - **Deletions** (`deleteLtxFiles`, `deleteAll`) read `generation.json` right before each
   `DeleteObjects` and fail if a higher generation is registered. `deleteAll` keeps
   `generation.json`.

@@ -11,7 +11,8 @@
  *  - GetObject and HeadObject honor `If-Match` (412) and `If-None-Match`
  *    (`304 NotModified`).
  *  - DeleteObject honors `If-Match`.
- * ListObjectsV2 and HeadObject report each object's ETag.
+ * ListObjectsV2 and HeadObject report each object's ETag. A listing returns
+ * the keys in order, `maxKeys` of them at most in a page.
  *
  * `onSend` runs before every command; tests use it to pause or fail requests.
  */
@@ -59,6 +60,8 @@ export class MemoryS3 {
   readonly objects = new Map<string, StoredObject>();
   readonly multiparts = new Map<string, MultipartUpload>();
   private uploadSeq = 0;
+  /** The most objects a listing returns in one page (1000 on S3). Tests lower it to list in several pages. */
+  maxKeys = 1000;
   /** Called before each command is handled (e.g. to delay or fail it). */
   onSend: ((command: any) => void | Promise<void>) | null = null;
 
@@ -171,13 +174,28 @@ export class MemoryS3 {
 
   private list(cmd: any) {
     const prefix = cmd.input.Prefix ?? '';
-    const contents: any[] = [];
-    for (const [k, obj] of this.objects) {
+    const keys: string[] = [];
+    for (const k of this.objects.keys()) {
       const slash = k.indexOf('/');
       const bucket = k.slice(0, slash);
       if (bucket !== cmd.input.Bucket) continue;
       const key = k.slice(slash + 1);
       if (!key.startsWith(prefix)) continue;
+      keys.push(key);
+    }
+    // Like S3: in the order of the keys, a page at a time, each page starting after the last key of the previous one
+    keys.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+    const limit = Math.min(cmd.input.MaxKeys ?? this.maxKeys, this.maxKeys);
+    const after: string | undefined = cmd.input.ContinuationToken;
+    const contents: any[] = [];
+    let truncated = false;
+    for (const key of keys) {
+      if (after !== undefined && Buffer.compare(Buffer.from(key), Buffer.from(after)) <= 0) continue;
+      if (contents.length >= limit) {
+        truncated = true;
+        break;
+      }
+      const obj = this.objects.get(this.key(cmd.input.Bucket, key))!;
       contents.push({
         Key: key,
         Size: obj.body.length,
@@ -185,7 +203,8 @@ export class MemoryS3 {
         ETag: etagOf(obj),
       });
     }
-    return { Contents: contents, IsTruncated: false };
+    if (!truncated) return { Contents: contents, IsTruncated: false };
+    return { Contents: contents, IsTruncated: true, NextContinuationToken: contents[contents.length - 1].Key };
   }
 
   private get(cmd: any) {

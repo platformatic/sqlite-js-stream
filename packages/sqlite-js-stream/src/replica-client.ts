@@ -54,9 +54,24 @@ export interface ReplicaClient {
    * must guarantee that the files it counted were all visible under one
    * unchanged state of the replica. {@link Replica.calcPos} uses it when the
    * client has it, and lists each level with {@link ReplicaClient.ltxFiles}
-   * otherwise.
+   * otherwise. A backend which cannot establish that state, because it keeps
+   * changing, fails with {@link ErrReplicaChanging}: the call can be retried.
    */
   maxTXID?(): Promise<TXID>;
+  /**
+   * Optional. Lists in one operation the LTX files of the levels `minLevel`
+   * to `maxLevel` which end above `after` (`maxTXID > after`), in the order
+   * of the levels. A backend implements it when it can list the levels more
+   * cheaply than one by one with {@link ReplicaClient.ltxFiles}, and must
+   * guarantee that the files it returns were all visible under one unchanged
+   * state of the replica. It keeps in memory the files it returns and no
+   * other: a caller passes the highest `after` it can. The restore plan of
+   * the latest backup and {@link Replica.follow} use it when the client has
+   * it. A backend which cannot establish that state, because it keeps
+   * changing, fails with {@link ErrReplicaChanging} and returns no file: the
+   * call can be retried.
+   */
+  ltxFilesAbove?(opts: LTXFilesAboveOptions): Promise<FileInfo[]>;
   /**
    * openLtxFile returns a reader over an LTX file range. If size is 0 the range
    * extends to the end of the file. Throws if the file does not exist.
@@ -82,8 +97,28 @@ export interface ReplicaClient {
    * caller's next restore misses is ever read. Call it before restoring, then
    * write. Backends that support fencing implement this method (PostgreSQL,
    * S3).
+   *
+   * A backend which finds the position of the replica while it registers may
+   * resolve with it: the TXID {@link ReplicaClient.maxTXID} or
+   * {@link Replica.calcPos} would return when the call resolves, with the
+   * same guarantee, so that the caller does not compute it again right
+   * after. It is the position at that time only: what the writer of this
+   * generation uploads later is not in it. A backend resolves with nothing
+   * when it does not compute the position, or could not prove it (S3 during
+   * a concurrent change of the generations): the caller then computes it.
    */
-  registerGeneration?(generation: bigint): Promise<void>;
+  registerGeneration?(generation: bigint): Promise<TXID | undefined | void>;
+}
+
+/** Options of {@link ReplicaClient.ltxFilesAbove}. */
+export interface LTXFilesAboveOptions {
+  /** Only the files with a `maxTXID` above this one are returned (0: all of them). */
+  after: TXID;
+  /** The lowest level listed. Defaults to 0. */
+  minLevel?: number;
+  /** The highest level listed. Defaults to the snapshot level. */
+  maxLevel?: number;
+  useMetadata: boolean;
 }
 
 export interface LTXFilesOptions {

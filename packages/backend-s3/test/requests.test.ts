@@ -81,8 +81,8 @@ test('maxTXID reads the fences twice, not once per level', async () => {
   const reader = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3 });
   const counts = count(s3, 'db');
   assert.equal(await reader.maxTXID(), 2n);
-  // One read before the levels, one after them to check it did not change.
-  assert.deepEqual(counts, { fences: 2, lists: levels.length, heads: 0 });
+  // One read before the levels, one after them to check it did not change, and one listing for all the levels.
+  assert.deepEqual(counts, { fences: 2, lists: 1, heads: 0 });
 
   // Listing level by level reads them for every level, and sees the same files.
   counts.fences = 0;
@@ -121,14 +121,14 @@ test('maxTXID does not keep the fences for the next call', async () => {
 });
 
 /**
- * When the listing of level 3 is first sent, a new owner registers generation
- * 2 (fence at TXID 1), and a delayed upload of the old owner then lands at
- * level 5, above the fence.
+ * When the listing of the levels is first sent, a new owner registers
+ * generation 2 (fence at TXID 1), and a delayed upload of the old owner then
+ * lands at level 5, above the fence.
  */
 function supersedeDuringScan(s3: MemoryS3): void {
   let done = false;
   s3.onSend = async (command) => {
-    if (done || !(command instanceof ListObjectsV2Command) || command.input.Prefix !== 'db/ltx/3/') return;
+    if (done || !(command instanceof ListObjectsV2Command) || command.input.Prefix !== 'db/ltx/') return;
     done = true;
     const owner = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 2n });
     await owner.registerGeneration(2n);
@@ -167,7 +167,7 @@ test('Replica.calcPos ignores a file which a fence recorded during the scan hide
   assert.equal(await replica.calcPos(), 1n);
 });
 
-test('maxTXID reads the fences for each level when the generation object keeps changing', async () => {
+test('maxTXID fails, to be retried, when the generation object keeps changing', async () => {
   const s3 = new MemoryS3();
   const old = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 1n });
   await old.registerGeneration(1n);
@@ -181,7 +181,6 @@ test('maxTXID reads the fences for each level when the generation object keeps c
     if (command instanceof GetObjectCommand && command.input.Key === `db/${GenerationObjectName}`) counts.fences++;
     if (!(command instanceof ListObjectsV2Command)) return;
     counts.lists++;
-    if (command.input.Prefix !== 'db/ltx/9/') return;
     // Another generation registers during every scan, with a fence above all the files.
     generation++;
     s3.objects.set(`b/db/${GenerationObjectName}`, {
@@ -190,9 +189,11 @@ test('maxTXID reads the fences for each level when the generation object keeps c
       lastModified: new Date(),
     });
   };
+  await assert.rejects(reader.maxTXID(), { code: 'ERR_REPLICA_CHANGING' });
+  // Five scans of two reads and one listing each, and no scan which is not checked afterwards.
+  assert.deepEqual(counts, { fences: 5 * 2, lists: 5 });
+  s3.onSend = null;
   assert.equal(await reader.maxTXID(), 2n);
-  // Three scans of two reads each, then one read per level.
-  assert.deepEqual(counts, { fences: 3 * 2 + levels.length, lists: 4 * levels.length });
 });
 
 test('registerGeneration reads the fences once to find the latest TXID', async () => {
@@ -206,7 +207,7 @@ test('registerGeneration reads the fences once to find the latest TXID', async (
   const counts = count(s3, 'db');
   await writer.registerGeneration(2n);
   // One read to raise the generation, one for the scan, one to record the fence.
-  assert.deepEqual(counts, { fences: 3, lists: levels.length, heads: 0 });
+  assert.deepEqual(counts, { fences: 3, lists: 1, heads: 0 });
   assert.deepEqual((await writer.getGenerationState())?.fences.at(-1), { generation: 2n, txid: 2n });
 });
 
@@ -222,7 +223,7 @@ test('Replica.calcPos reads the fences twice, not once per level', async (t) => 
 
   const counts = count(s3, 'db');
   assert.equal(await replica.calcPos(), 2n);
-  assert.deepEqual(counts, { fences: 2, lists: levels.length, heads: 0 });
+  assert.deepEqual(counts, { fences: 2, lists: 1, heads: 0 });
 });
 
 test('the bucket is checked once for several syncs', async (t) => {
