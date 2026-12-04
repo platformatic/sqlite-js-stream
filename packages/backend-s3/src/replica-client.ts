@@ -51,6 +51,7 @@ import {
 import {
   DefaultLeasePath,
   ErrGenerationSuperseded,
+  ErrReplicaChanging,
   HeaderSize,
   InvalidArgumentError,
   LTXError,
@@ -61,6 +62,7 @@ import {
   unmarshalHeader,
   type FileInfo,
   type Logger,
+  type LTXFilesAboveOptions,
   type LTXFilesOptions,
   type OpenLTXFileOptions,
   type ReplicaClient,
@@ -263,8 +265,12 @@ function decodeGenerationState(data: Uint8Array): GenerationState {
   };
 }
 
-/** Scans of the levels which a change of the generation object may interrupt before they are listed one by one. */
-const SCAN_ATTEMPTS = 3;
+/**
+ * Scans of the levels which a change of the generation object may interrupt
+ * before the scan fails with {@link ErrReplicaChanging}. A registration
+ * writes the object twice, so two of them back to back interrupt four scans.
+ */
+const SCAN_ATTEMPTS = 5;
 
 /**
  * Whether two reads of the generation object returned the same object: by
@@ -283,6 +289,22 @@ function sameGenerationObject(
     if (x.generation !== y.generation || x.txid !== y.txid) return false;
   }
   return true;
+}
+
+/** A file of a listing, with what tells its generation: its key and its ETag. */
+interface ListedFile {
+  info: FileInfo;
+  key: string;
+  etag: string | undefined;
+}
+
+/** The lowest TXID of `fences`, or null without fences: no fence hides a file ending at or below it. */
+function lowestFenceTXID(fences: readonly GenerationFence[]): bigint | null {
+  let lowest: bigint | null = null;
+  for (const f of fences) {
+    if (lowest === null || f.txid < lowest) lowest = f.txid;
+  }
+  return lowest;
 }
 
 /** Runs `fn` over `items` with at most `limit` calls in flight, preserving order. */
@@ -488,8 +510,24 @@ export class S3ReplicaClient implements ReplicaClient {
    * Call it before restoring: the restore then sees every file that a former
    * writer can still make part of the replica. Registering the current
    * generation again is a no-op that keeps its fence.
+   *
+   * Resolves with the position of the replica, the TXID {@link maxTXID}
+   * returns, when the scan of this call proves it, so that the caller does
+   * not scan the levels again right after:
+   *  - a first registration returns the TXID of the fence it recorded. The
+   *    files of lower generations which end above it are hidden from then on,
+   *    and this generation has written nothing yet;
+   *  - registering again a generation which has its fence returns the TXID
+   *    of the scan, when the generation object was the same before and after
+   *    it, which is what {@link maxTXID} guarantees. This generation may have
+   *    written files since its first registration: they are counted.
+   * It resolves with `undefined` otherwise (the generation object changed
+   * during the scan, or another registration of the same generation recorded
+   * the fence): the caller then asks {@link maxTXID}. In both cases the TXID
+   * is the position at the time of the call, as one of {@link maxTXID} is:
+   * what the writer of this generation uploads afterwards is not in it.
    */
-  async registerGeneration(generation: bigint): Promise<void> {
+  async registerGeneration(generation: bigint): Promise<bigint | undefined> {
     // 1. Raise the generation (compare-and-swap on the generation object).
     for (let attempt = 0; ; attempt++) {
       if (attempt >= MAX_CONDITIONAL_ATTEMPTS) {
@@ -510,10 +548,16 @@ export class S3ReplicaClient implements ReplicaClient {
     //    land from now on and end above it are not part of the replica.
     //    The fences are read once for the scan, after the registration: step 3
     //    looks at the generation object again before it records the fence.
-    const fences = (await this.readGenerationObject())?.state.fences ?? [];
-    const txid = await this.maxVisibleTXID(fences);
+    //    The generation of the files it looks at is read from the store, not
+    //    from the cache of this client: see `isVisible`.
+    const scanned = await this.readGenerationObject();
+    const txid = await this.maxVisibleTXID(scanned?.state.fences ?? []);
 
     // 3. Record the fence, unless a higher generation registered meanwhile.
+    //    The TXID is the position of the replica only if the generation
+    //    object did not change during the scan: the first look of this step
+    //    tells it, and a write which then succeeds is conditional on it.
+    let position: bigint | undefined;
     for (let attempt = 0; ; attempt++) {
       if (attempt >= MAX_CONDITIONAL_ATTEMPTS) {
         throw new Error('S3 replica client: too many conflicts recording the generation fence');
@@ -521,21 +565,37 @@ export class S3ReplicaClient implements ReplicaClient {
       const cur = await this.readGenerationObject();
       const stored = cur?.state.generation ?? generation;
       if (stored > generation) throw this.superseded(stored);
+      const unchanged = attempt === 0 && sameGenerationObject(scanned, cur);
       const fences = cur?.state.fences ?? [];
-      if (fences.some((f) => f.generation === generation)) break;
+      let fenced = false;
+      for (const f of fences) {
+        if (f.generation === generation) fenced = true;
+      }
+      if (fenced) {
+        // Registered before: the fences of the scan had this one already.
+        if (unchanged) position = txid;
+        break;
+      }
       const next = { generation, fences: [...fences, { generation, txid }] };
-      if (await this.writeGenerationObject(next, cur?.etag ?? null)) break;
+      if (await this.writeGenerationObject(next, cur?.etag ?? null)) {
+        if (unchanged) position = txid;
+        break;
+      }
     }
-    this.logger.debug('registered generation', { generation, txid });
+    this.logger.debug('registered generation', { generation, txid, position });
+    return position;
   }
 
-  /** Returns the generation of an object (from `ltx-generation`), or null if it is gone. */
+  /** Returns the generation this client remembers for an object, by key and ETag, if any. */
+  private cachedGeneration(key: string, etag: string | undefined): bigint | undefined {
+    return etag ? this.objectGenerations.get(`${key}\n${etag}`) : undefined;
+  }
+
+  /**
+   * Reads the generation of an object from the store (from `ltx-generation`),
+   * or returns null if it is gone, and remembers it.
+   */
   private async objectGeneration(key: string, etag: string | undefined): Promise<bigint | null> {
-    const cacheKey = etag ? `${key}\n${etag}` : null;
-    if (cacheKey !== null) {
-      const cached = this.objectGenerations.get(cacheKey);
-      if (cached !== undefined) return cached;
-    }
     let head;
     try {
       head = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }));
@@ -571,9 +631,11 @@ export class S3ReplicaClient implements ReplicaClient {
    * listed: the object is read before the first level and again after the
    * last one, and when it changed meanwhile (a generation registered, a fence
    * recorded) the TXID is discarded and the levels are scanned again. After
-   * {@link SCAN_ATTEMPTS} scans which a change interrupted, the fences are
-   * read for each level, as {@link ltxFiles} does. Only the highest TXID is
-   * kept while it lists, never the files, and nothing is kept afterwards.
+   * {@link SCAN_ATTEMPTS} scans which a change interrupted, it fails with
+   * {@link ErrReplicaChanging}, which the caller may retry: no TXID is
+   * returned which a fence recorded meanwhile could hide. Only the highest
+   * TXID is kept while it lists, never the files, and nothing is kept
+   * afterwards.
    */
   async maxTXID(): Promise<bigint> {
     for (let attempt = 0; attempt < SCAN_ATTEMPTS; attempt++) {
@@ -583,28 +645,173 @@ export class S3ReplicaClient implements ReplicaClient {
       if (sameGenerationObject(before, after)) return txid;
       this.logger.debug('generation object changed during a scan of the levels', { attempt });
     }
-    let txid = 0n;
-    for (let level = 0; level <= SnapshotLevel; level++) {
-      for await (const info of this.ltxFiles({ level, seek: 0n, useMetadata: false })) {
-        if (info.maxTXID > txid) txid = info.maxTXID;
+    throw new ErrReplicaChanging(SCAN_ATTEMPTS);
+  }
+
+  /**
+   * Lists in one operation the files of the levels `minLevel` to `maxLevel`
+   * (all of them by default) which end above `after`, in the order of the
+   * levels. They were all visible under one generation object that did not
+   * change while they were listed, as the files {@link maxTXID} counts: the
+   * object is read before and after the listing, and what was listed is
+   * discarded and listed again when it changed. After {@link SCAN_ATTEMPTS}
+   * listings which a change interrupted, it fails with
+   * {@link ErrReplicaChanging}, which the caller may retry: it never returns
+   * a listing it could not check.
+   *
+   * The levels are listed with one request for each 1000 objects of the
+   * replica, and a file ending at or below `after` costs nothing more: its
+   * generation is not asked for. Only the files returned are kept.
+   */
+  async ltxFilesAbove(opts: LTXFilesAboveOptions): Promise<FileInfo[]> {
+    const minLevel = opts.minLevel ?? 0;
+    const maxLevel = opts.maxLevel ?? SnapshotLevel;
+    for (let attempt = 0; attempt < SCAN_ATTEMPTS; attempt++) {
+      const before = await this.readGenerationObject();
+      const fences = before?.state.fences ?? [];
+      const lowestFence = lowestFenceTXID(fences);
+      const files: FileInfo[] = [];
+      for await (const page of this.listLevels()) {
+        const wanted: ListedFile[] = [];
+        for (const file of page) {
+          const { level, maxTXID } = file.info;
+          if (level >= minLevel && level <= maxLevel && maxTXID > opts.after) wanted.push(file);
+        }
+        const visible = await mapLimit(wanted, HEAD_CONCURRENCY, (file) => this.isVisible(file, fences, lowestFence, false));
+        for (let i = 0; i < wanted.length; i++) {
+          if (visible[i]) files.push(wanted[i].info);
+        }
       }
+      const after = await this.readGenerationObject();
+      if (sameGenerationObject(before, after)) return files;
+      this.logger.debug('generation object changed during a listing of the levels', { attempt });
     }
-    return txid;
+    throw new ErrReplicaChanging(SCAN_ATTEMPTS);
   }
 
   /**
    * Returns the highest TXID among the files of all the levels which `fences`
    * leave visible, with no look at the generation object: the caller reads
    * it, and checks it again before it relies on the result.
+   *
+   * The levels are listed with one request for each 1000 objects, and only
+   * the highest TXID is kept from one page to the next. A file which ends at
+   * or below the highest TXID found so far cannot raise it, whatever its
+   * generation, so its generation is not asked for: the files of a page are
+   * looked at from the highest TXID down, until one is visible. The few
+   * generations it needs are read from the store, never from the cache: the
+   * TXID becomes a fence, or the position a writer starts from.
    */
   private async maxVisibleTXID(fences: readonly GenerationFence[]): Promise<bigint> {
+    const lowestFence = lowestFenceTXID(fences);
     let txid = 0n;
-    for (let level = 0; level <= SnapshotLevel; level++) {
-      for await (const info of this.listLevel({ level, seek: 0n, useMetadata: false }, fences)) {
-        if (info.maxTXID > txid) txid = info.maxTXID;
+    for await (const page of this.listLevels()) {
+      const above: ListedFile[] = [];
+      for (const file of page) {
+        if (file.info.maxTXID > txid) above.push(file);
+      }
+      above.sort((a, b) => (a.info.maxTXID > b.info.maxTXID ? -1 : a.info.maxTXID < b.info.maxTXID ? 1 : 0));
+      // One file first: the highest is visible unless a superseded writer left it. Then twice as many each time.
+      let size = 1;
+      for (let i = 0, found = false; i < above.length && !found; i += size, size = Math.min(size * 2, HEAD_CONCURRENCY)) {
+        const batch = above.slice(i, i + size);
+        const visible = await mapLimit(batch, HEAD_CONCURRENCY, (file) => this.isVisible(file, fences, lowestFence, true));
+        for (let j = 0; j < batch.length && !found; j++) {
+          if (!visible[j]) continue;
+          txid = batch[j].info.maxTXID;
+          found = true;
+        }
       }
     }
     return txid;
+  }
+
+  /**
+   * Whether `fences` leave a listed file visible. A file ending at or below
+   * the lowest fence is, whatever its generation; another one needs its
+   * generation (a HeadObject request, cached per key and ETag).
+   *
+   * The cache can be wrong: an object replaced with the same bytes keeps its
+   * key and its ETag, with another generation.
+   *  - A cached generation which hides the file is never trusted: a newer
+   *    writer replaces the hidden file of a superseded one (`commitFenced`),
+   *    and the file it acknowledged would stay hidden. The generation is read
+   *    again from the store. That replacement only raises the generation, so
+   *    a cached generation which leaves the file visible stays right after
+   *    it.
+   *  - A cached generation which leaves the file visible is wrong only when
+   *    the object was deleted, then written again with the same bytes by a
+   *    writer of a lower generation (a delayed upload, an unfenced writer).
+   *    With `fresh`, the cache is not used at all, which rules that out too:
+   *    the scans of the position ask for it, since they need few generations,
+   *    and what they return becomes a fence, or the TXID a writer starts
+   *    from. The listings keep the cached answer, as they always did.
+   */
+  private async isVisible(
+    file: ListedFile,
+    fences: readonly GenerationFence[],
+    lowestFence: bigint | null,
+    fresh: boolean,
+  ): Promise<boolean> {
+    if (lowestFence === null || file.info.maxTXID <= lowestFence) return true;
+    if (!fresh) {
+      const cached = this.cachedGeneration(file.key, file.etag);
+      if (cached !== undefined && isFenced(fences, cached, file.info.maxTXID)) return true;
+    }
+    const generation = await this.objectGeneration(file.key, file.etag);
+    return generation !== null && isFenced(fences, generation, file.info.maxTXID);
+  }
+
+  /**
+   * Lists the LTX files of every level with one listing of their common
+   * prefix, a page of at most 1000 objects at a time, in the order of the
+   * keys: level by level. Nothing is kept from one page to the next. Keys
+   * which are not those of an LTX file of a level are skipped, as a listing
+   * of each level skips them.
+   */
+  private async *listLevels(): AsyncIterable<ListedFile[]> {
+    const prefix = `${this.prefix ? `${this.prefix}/` : ''}ltx/`;
+    let token: string | undefined;
+    do {
+      const res = await this.client.send(
+        new ListObjectsV2Command({
+          Bucket: this.bucket,
+          Prefix: prefix,
+          ContinuationToken: token,
+        }),
+      );
+      const page: ListedFile[] = [];
+      for (const obj of res.Contents ?? []) {
+        if (!obj.Key) continue;
+        const rest = obj.Key.slice(prefix.length);
+        const slash = rest.indexOf('/');
+        if (slash < 0) continue;
+        const level = Number(rest.slice(0, slash));
+        // The directory of a level is its number, as `levelPrefix` writes it
+        if (!Number.isInteger(level) || level < 0 || level > SnapshotLevel || String(level) !== rest.slice(0, slash)) continue;
+        let minTXID: bigint;
+        let maxTXID: bigint;
+        try {
+          ({ minTXID, maxTXID } = parseFilename(rest.slice(slash + 1)));
+        } catch (err) {
+          this.logger.debug('skipping a key which is not an ltx file', { key: obj.Key, err });
+          continue;
+        }
+        page.push({
+          key: obj.Key,
+          etag: obj.ETag,
+          info: {
+            level,
+            minTXID,
+            maxTXID,
+            size: obj.Size ?? 0,
+            createdAt: (obj.LastModified ?? new Date(0)).getTime(),
+          },
+        });
+      }
+      yield page;
+      token = res.IsTruncated ? (res.NextContinuationToken ?? undefined) : undefined;
+    } while (token);
   }
 
   /** Lists the LTX files of a level which `fences` leave visible. */
@@ -652,11 +859,7 @@ export class S3ReplicaClient implements ReplicaClient {
       let visible: boolean[] = page.map(() => true);
       if (lowestFence !== null) {
         const fence = lowestFence;
-        visible = await mapLimit(page, HEAD_CONCURRENCY, async (p) => {
-          if (p.info.maxTXID <= fence) return true;
-          const generation = await this.objectGeneration(p.key, p.etag);
-          return generation !== null && isFenced(fences, generation, p.info.maxTXID);
-        });
+        visible = await mapLimit(page, HEAD_CONCURRENCY, (p) => this.isVisible(p, fences, fence, false));
       }
       for (let i = 0; i < page.length; i++) {
         if (visible[i]) yield page[i].info;

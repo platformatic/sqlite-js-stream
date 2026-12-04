@@ -372,9 +372,24 @@ directory:
   race the protocol leaves open, and it needs the old writer to pause between
   the check and the request.
 - Once a fence exists, listing a file that ends above the lowest fence costs
-  one `HeadObject` request to read its generation (cached per key and ETag; a
-  writer knows its own files). Replicas that never registered a generation pay
-  one `GetObject` of `generation.json` per listing (a 404).
+  one `HeadObject` request to read its generation (cached per key and ETag by
+  each client; a writer knows its own files; a cached generation which hides
+  the file is read again, since a newer writer may have replaced the file with
+  the same bytes). Replicas that never registered a
+  generation pay one `GetObject` of `generation.json` per listing (a 404).
+- The position (`calcPos()`, and the scan of `registerGeneration()`) lists all
+  the levels with one request per 1000 objects, and asks for the generation of
+  the files which could raise it only, from the highest TXID down: one
+  `HeadObject` per page as a rule, always sent, never answered from the cache.
+  `registerGeneration(n)` resolves with that
+  position (or `undefined` when a concurrent change of `generation.json` left
+  it unproven), so `calcPos()` need not follow it. The plan of a latest restore
+  and `follow()` list the levels the same way, and skip the files at or below
+  the snapshot, or the applied TXID, before asking for their generation.
+- These scans check that `generation.json` did not change while they listed,
+  and start over if it did. After 5 scans interrupted that way they fail with
+  `ErrReplicaChanging` (`ERR_REPLICA_CHANGING`) rather than return files a new
+  fence may hide: retry the call. `follow()` retries at its next poll.
 - `deleteAll()` keeps `generation.json`, so a superseded writer stays fenced.
 
 The file backend does not implement fenced writes.

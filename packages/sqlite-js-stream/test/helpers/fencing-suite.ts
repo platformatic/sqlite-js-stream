@@ -25,7 +25,7 @@ import {
 
 /** A replica client with the fenced-write capability. */
 export interface FencedClient extends ReplicaClient {
-  registerGeneration(generation: bigint): Promise<void>;
+  registerGeneration(generation: bigint): Promise<bigint | undefined | void>;
 }
 
 /** Storage under test. Every client made by one backend shares its storage. */

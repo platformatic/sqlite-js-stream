@@ -59,6 +59,7 @@ import { noopLogger } from './util/logger.ts';
 import {
   DatabaseError,
   ErrGenerationSuperseded,
+  ErrReplicaChanging,
   ErrPagedVfsUnavailable,
   ErrReplicaAhead,
   InvalidArgumentError,
@@ -1122,7 +1123,15 @@ export class Replica {
     // mid-batch the sidecar is stale and the next run re-applies the same files
     // (LTX files are immutable and page content is deterministic, so this is safe).
     while (!signal?.aborted) {
-      const batch = await this.collectFollowBatch(currentMax);
+      let batch: FileInfo[] = [];
+      try {
+        batch = await this.collectFollowBatch(currentMax);
+      } catch (err) {
+        // No listing could tell which files are part of the replica: nothing is applied, and nothing is
+        // skipped, the next poll lists again from the same TXID.
+        if (!(err instanceof ErrReplicaChanging)) throw err;
+        this.logger.warn('follow: the replica is changing, retrying at the next poll', { err });
+      }
       if (batch.length > 0) {
         currentMax = await this.applyFollowBatch(outputPath, batch, currentMax, pageSize);
         await writeTxidFile(txidPath, currentMax);
@@ -1143,12 +1152,8 @@ export class Replica {
    * as a data gap in {@link collectFollowBatch}.)
    */
   private async validateResumePoint(saved: bigint, outputPath: string, txidPath: string): Promise<void> {
-    let latestMax = 0n;
-    for (let level = 0; level <= SnapshotLevel; level++) {
-      for await (const info of this.client.ltxFiles({ level, seek: 0n, useMetadata: false })) {
-        if (info.maxTXID > latestMax) latestMax = info.maxTXID;
-      }
-    }
+    // The highest TXID of the replica is its position
+    const latestMax = await this.calcPos();
     if (latestMax !== 0n && saved > latestMax) {
       throw new FollowAheadOfLatestError(
         `saved TXID ${hexTxid(saved)} is ahead of the latest snapshot ` +
@@ -1174,10 +1179,12 @@ export class Replica {
         return plan;
       } catch (err) {
         if (signal?.aborted) throw err;
-        // An empty replica is the only case we retry; anything else is a real error.
-        if (!(err instanceof NoMatchingBackupError)) {
+        // An empty replica, and one whose generations changed during every listing, are the only cases we
+        // retry; anything else is a real error.
+        if (!(err instanceof NoMatchingBackupError) && !(err instanceof ErrReplicaChanging)) {
           throw err;
         }
+        if (err instanceof ErrReplicaChanging) this.logger.warn('follow: the replica is changing, retrying the initial restore', { err });
         await sleep(intervalMs, undefined, { signal });
       }
     }
@@ -1190,11 +1197,16 @@ export class Replica {
    * if the very next file (currentMax + 1) is missing, e.g. retention pruned it.
    */
   private async collectFollowBatch(currentMax: bigint): Promise<FileInfo[]> {
-    const candidates: FileInfo[] = [];
-    for (let level = 0; level <= SnapshotLevel; level++) {
-      for await (const info of this.client.ltxFiles({ level, seek: 0n, useMetadata: false })) {
-        if (info.maxTXID <= currentMax) continue;
-        candidates.push(info);
+    let candidates: FileInfo[] = [];
+    if (this.client.ltxFilesAbove !== undefined) {
+      // A client which lists the levels at once, under one state of the replica
+      candidates = await this.client.ltxFilesAbove({ after: currentMax, useMetadata: false });
+    } else {
+      for (let level = 0; level <= SnapshotLevel; level++) {
+        for await (const info of this.client.ltxFiles({ level, seek: 0n, useMetadata: false })) {
+          if (info.maxTXID <= currentMax) continue;
+          candidates.push(info);
+        }
       }
     }
     candidates.sort((a, b) =>
@@ -1733,11 +1745,19 @@ export async function calcRestorePlan(
   // Collect candidate files from every compaction level (0..SnapshotLevel-1).
   // Compaction moves data to higher levels, so a TXID range may be represented
   // by a file at any level; gather them all and prefer the highest level first.
-  const candidates: FileInfo[] = [];
-  for (let level = 0; level < SnapshotLevel; level++) {
-    for await (const info of client.ltxFiles({ level, seek: 0n, useMetadata })) {
-      if (!beforeTarget(info)) continue;
-      candidates.push(info);
+  let candidates: FileInfo[] = [];
+  if (client.ltxFilesAbove !== undefined && txID === 0n && timestampMs === undefined) {
+    // The latest backup, with a client which lists the levels at once: the
+    // files which end at or below the base are skipped below, so they are
+    // not asked for. A restore to a point in time lists each level instead,
+    // to keep only the files before its target.
+    candidates = await client.ltxFilesAbove({ after: currentMax, maxLevel: SnapshotLevel - 1, useMetadata });
+  } else {
+    for (let level = 0; level < SnapshotLevel; level++) {
+      for await (const info of client.ltxFiles({ level, seek: 0n, useMetadata })) {
+        if (!beforeTarget(info)) continue;
+        candidates.push(info);
+      }
     }
   }
   // Order by minTXID, then by higher level (more compacted) first, so a file

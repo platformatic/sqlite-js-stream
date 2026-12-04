@@ -92,6 +92,26 @@ export class ErrGenerationSuperseded extends SqliteJsStreamError {
 }
 
 /**
+ * The generations of the replica kept changing while its files were listed
+ * (`ERR_REPLICA_CHANGING`): writers registered one after the other, and no
+ * listing could tell which files are part of the replica. Nothing was
+ * returned rather than files which a fence recorded meanwhile may hide.
+ * Raised by a client which lists under one state of the replica (the S3
+ * client: its position and its listing of all the levels). It is transient:
+ * call again. {@link Replica.follow} does, at its next poll.
+ */
+export class ErrReplicaChanging extends SqliteJsStreamError {
+  /** The listings which a change interrupted. */
+  readonly attempts: number;
+
+  constructor(attempts: number) {
+    super('ERR_REPLICA_CHANGING', `the generations of the replica changed during each of ${attempts} listings; retry`);
+    this.name = 'ErrReplicaChanging';
+    this.attempts = attempts;
+  }
+}
+
+/**
  * The replica is ahead of the local database (`ERR_REPLICA_AHEAD`): its latest
  * TXID is higher than the local one, so local changes would be numbered with
  * TXIDs the replica already has. Raised by `sync()` instead of silently not
