@@ -383,7 +383,8 @@ directory:
   `HeadObject` per page as a rule, always sent, never answered from the cache.
   `registerGeneration(n)` resolves with that
   position (or `undefined` when a concurrent change of `generation.json` left
-  it unproven), so `calcPos()` need not follow it. The plan of a latest restore
+  it unproven), so `calcPos()` need not follow it: give it to the `Replica` as
+  its `position` option, and its first sync does not scan either. The plan of a latest restore
   and `follow()` list the levels the same way, and skip the files at or below
   the snapshot, or the applied TXID, before asking for their generation.
 - These scans check that `generation.json` did not change while they listed,

@@ -369,11 +369,28 @@ export class Replica {
       compactionLevels?: CompactionLevels;
       leaser?: Leaser;
       openReader?: OpenReader;
+      /**
+       * The position of the replica, when the caller already knows it: the
+       * TXID that `registerGeneration()` of the client returned for this
+       * writer. {@link pos} then answers it without scanning the replica, so
+       * the first sync does not list its levels. It must be the position the
+       * replica has now, and no other writer may be able to move it: a lower
+       * one makes the next sync upload over files the replica has, a higher
+       * one makes it skip transactions. Without it, or after a restore, the
+       * position is read from the replica.
+       */
+      position?: bigint;
     } = {},
   ) {
     this.path = path;
     this.client = client;
     this.logger = logger;
+    if (options.position !== undefined) {
+      if (typeof options.position !== 'bigint' || options.position < 0n) {
+        throw new TypeError('position must be a non-negative bigint');
+      }
+      this.posValue = options.position;
+    }
     if (options.compactionLevels) {
       this.compactionLevelsValue = options.compactionLevels;
     } else if (options.maxLevel !== undefined) {
