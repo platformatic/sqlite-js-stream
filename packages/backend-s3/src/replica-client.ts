@@ -344,45 +344,103 @@ function asBuffer(bytes: Uint8Array): Buffer {
 }
 
 /**
- * The file of a level-0 object whose size the store did not tell: its first
- * bytes tell whether it is compressed. A file which is not is passed on as
- * it comes, without being held in memory.
+ * The body of an object whose size the store did not tell, read a part at a
+ * time: enough of it to tell what the object is, then the rest as a stream,
+ * so that a large one is never held in memory.
  */
-async function expandUnsized(body: unknown, logger: Logger): Promise<Readable | Uint8Array> {
-  if (body instanceof Uint8Array) return expandFile(body);
+class BodyReader {
+  private readonly body: unknown;
+  private readonly logger: Logger;
+  private readonly chunks: AsyncIterator<Uint8Array>;
+  private held: Uint8Array[] = [];
+  private length = 0;
+  /** Whether the body was read to its end. */
+  ended = false;
 
-  const chunks = (body as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
-  const read: Uint8Array[] = [];
-  let length = 0;
-  let ended = false;
-  const readUpTo = async (wanted: number): Promise<Buffer> => {
-    while (length < wanted && !ended) {
-      const next = await chunks.next();
-      if (next.done) ended = true;
+  constructor(body: unknown, logger: Logger) {
+    this.body = body;
+    this.logger = logger;
+    const source = body instanceof Uint8Array ? Readable.from([body]) : (body as AsyncIterable<Uint8Array>);
+    this.chunks = source[Symbol.asyncIterator]();
+  }
+
+  /**
+   * Reads until `wanted` bytes are held or the body ends, and returns what
+   * is held: `wanted` bytes or more, as the chunks come, unless the body
+   * ended before.
+   */
+  async upTo(wanted: number): Promise<Buffer> {
+    while (this.length < wanted && !this.ended) {
+      const next = await this.chunks.next();
+      if (next.done) this.ended = true;
       else {
-        read.push(next.value);
-        length += next.value.length;
+        this.held.push(next.value);
+        this.length += next.value.length;
       }
     }
-    return Buffer.concat(read);
-  };
+    return this.held.length === 1 ? asBuffer(this.held[0]) : Buffer.concat(this.held);
+  }
 
-  const head = await readUpTo(ZLIB_HEADER_SIZE);
-  if (isCompressed(head)) return expandFile(await readUpTo(Infinity));
+  /** What is held, then what is left of the body, read as its reader asks for it. */
+  rest(): Readable {
+    let head: Uint8Array | null = this.length > 0 ? Buffer.concat(this.held) : null;
+    this.held = [];
+    let pulling = false;
+    const pull = async (stream: Readable): Promise<void> => {
+      try {
+        while (!this.ended && !stream.destroyed) {
+          const next = await this.chunks.next();
+          if (stream.destroyed) return;
+          if (next.done) this.ended = true;
+          else if (!stream.push(next.value)) return;
+        }
+        if (this.ended) stream.push(null);
+      } catch (err) {
+        stream.destroy(err as Error);
+      } finally {
+        pulling = false;
+      }
+    };
+    return new Readable({
+      read() {
+        if (head !== null) {
+          const first = head;
+          head = null;
+          if (!this.push(first)) return;
+        }
+        if (pulling) return;
+        pulling = true;
+        void pull(this);
+      },
+      // The body is closed when the destruction starts, not when it is done: the stream may be waiting for a chunk
+      // which never comes, or may never have been read. Its connection is free again.
+      destroy: (err, callback) => {
+        this.close();
+        callback(err);
+      },
+    });
+  }
 
-  const rest = async function* (): AsyncGenerator<Uint8Array> {
-    yield head;
-    for (let next = await chunks.next(); !next.done; next = await chunks.next()) yield next.value;
-  };
-  const stream = Readable.from(rest());
-  // The reader may stop before the end, or before it reads anything, when the generator has not started and cannot
-  // close the body itself: the body is closed with the stream, and its connection is free again
-  stream.once('close', () => {
-    const source = body as { destroy?: () => void };
+  /** Closes the body, whose connection is then free: what is left of it is not read. */
+  close(): void {
+    const source = this.body as { destroy?: () => void };
     if (typeof source.destroy === 'function') source.destroy();
-    else chunks.return?.().catch((err: unknown) => logger.debug('cannot close the body of an object', { err }));
-  });
-  return stream;
+    else {
+      this.chunks.return?.().catch((err: unknown) => this.logger.debug('cannot close the body of an object', { err }));
+    }
+  }
+}
+
+/**
+ * The file of a level-0 object whose size the store did not tell. No more of
+ * it is read than a small object has: a longer one is not compressed, and is
+ * passed on as it comes, without being held in memory.
+ */
+async function expandUnsized(body: unknown, logger: Logger): Promise<Readable | Uint8Array> {
+  const reader = new BodyReader(body, logger);
+  const head = await reader.upTo(MAX_SMALL_OBJECT_LIMIT + 1);
+  if (head.length <= MAX_SMALL_OBJECT_LIMIT) return expandFile(head);
+  return reader.ended ? head : reader.rest();
 }
 
 /** A zero size reads to the end of the expanded file. */
@@ -1282,9 +1340,13 @@ export class S3ReplicaClient implements ReplicaClient {
     const res = await this.client.send(
       new GetObjectCommand({ Bucket: this.bucket, Key: key, Range: `bytes=0-${MAX_SMALL_OBJECT_LIMIT}` }),
     );
-    const body = await readBody(res.Body);
+    // The answer to the range has one byte more than a small object at most, and is read to its end. A store which
+    // ignored the range answers with the whole object: what is left of a large one is not read.
+    const reader = new BodyReader(res.Body, this.logger);
+    const body = await reader.upTo(MAX_SMALL_OBJECT_LIMIT + 2);
+    if (!reader.ended) reader.close();
     const size = totalSize(res.ContentRange) ?? res.ContentLength ?? body.length;
-    return size > MAX_SMALL_OBJECT_LIMIT ? null : expandFile(body);
+    return size > MAX_SMALL_OBJECT_LIMIT || body.length > MAX_SMALL_OBJECT_LIMIT ? null : expandFile(body);
   }
 
   /** Reads a range of a file, which is one of the file and not of the object when it is stored compressed. */
@@ -1309,10 +1371,15 @@ export class S3ReplicaClient implements ReplicaClient {
     const total = totalSize(res.ContentRange);
     if (total !== null && total > MAX_SMALL_OBJECT_LIMIT) return res.Body as Readable;
 
-    // A small object, which may be compressed, or one whose size the store did not tell: it is asked for whole.
-    // The range which was answered is read first, so that it does not hold a connection while the other request
-    // waits for one, nor after that request failed.
-    const range = await readBody(res.Body);
+    // A small object, which may be compressed, or one whose size the store did not tell. No more of the range is
+    // read than a small object has: a longer one is the range of a larger object, which is not compressed, and is
+    // passed on as it comes.
+    const reader = new BodyReader(res.Body, this.logger);
+    const range = await reader.upTo(MAX_SMALL_OBJECT_LIMIT + 1);
+    if (range.length > MAX_SMALL_OBJECT_LIMIT) return reader.ended ? range : reader.rest();
+
+    // The object is asked for whole. The range was read to its end first: it does not hold a connection while the
+    // other request waits for one, nor after that request failed.
     const file = await this.readSmallFile(key);
     if (file !== null) return filePart(file, opts.offset, opts.size);
     // A larger object, which is not compressed: the range is the one of the file

@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
+import { PassThrough, Readable } from 'node:stream';
 import { buffer } from 'node:stream/consumers';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -355,29 +356,52 @@ test('the size of a file is the one of its object, when it is written, listed an
  * It counts the bodies it answered with which are neither read to their end nor closed: each holds a connection.
  */
 class Unsized extends MemoryS3 {
-  open = 0;
+  private readonly bodies: Readable[] = [];
+  /** The bodies which are neither read to their end nor destroyed. */
+  get open(): number {
+    return this.bodies.filter((body) => !body.readableEnded && !body.destroyed).length;
+  }
   /** The most bodies which were open when another object was asked for. */
   openAtSend = 0;
   /** Fails the requests for an object it returns true for. */
   fail: ((command: GetObjectCommand) => boolean) | null = null;
+  /** The size of the chunks a body comes in: all of it at once by default. */
+  chunkSize = Infinity;
+  /** The bytes of the bodies which were read from the store. */
+  pulled = 0;
+  /** A body which stops after its first chunk, and never ends: the next object asked for is answered with it. */
+  stalled: PassThrough | null = null;
+  /** Whether the whole object is the answer to a range, as from a store which does not know ranges. */
+  ignoreRanges = false;
 
   async send(command: unknown): Promise<any> {
     if (command instanceof GetObjectCommand) {
       this.openAtSend = Math.max(this.openAtSend, this.open);
       if (this.fail?.(command)) throw new Error('the request failed');
+      if (this.ignoreRanges) command.input.Range = undefined;
     }
     const res = await super.send(command);
     if (command instanceof GetObjectCommand) {
       delete res.ContentLength;
       delete res.ContentRange;
-      this.open++;
-      let released = false;
-      const release = (): void => {
-        if (!released) this.open--;
-        released = true;
-      };
-      res.Body.once('end', release);
-      res.Body.once('close', release);
+      const body = await buffer(res.Body);
+      if (this.stalled !== null) {
+        res.Body = this.stalled;
+        this.stalled.write(body.subarray(0, Math.min(body.length, this.chunkSize)));
+        this.stalled = null;
+      } else {
+        const store = this;
+        res.Body = Readable.from(
+          (function* () {
+            for (let at = 0; at < body.length; at += store.chunkSize) {
+              const chunk = body.subarray(at, Math.min(body.length, at + store.chunkSize));
+              store.pulled += chunk.length;
+              yield chunk;
+            }
+          })(),
+        );
+      }
+      this.bodies.push(res.Body);
     }
     return res;
   }
@@ -444,6 +468,69 @@ test('a read leaves no body open when it fails, or when its stream is destroyed 
   stream.destroy();
   await once(stream, 'close');
   assert.equal(s3.open, 0);
+});
+
+test('a range whose size the store did not tell is not held in memory when it is a large one', async () => {
+  const s3 = new Unsized();
+  const writer = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: null });
+  await writer.registerGeneration(1n);
+  const body = Buffer.from(makeBody(1n, randomBytes(256 * 1024)));
+  await write(writer, 1n, body);
+  s3.chunkSize = 1024;
+
+  s3.pulled = 0;
+  const stream = await writer.openLtxFile({ level: 0, minTXID: 1n, maxTXID: 1n, offset: 150, size: 0 });
+  // Enough was read to tell that the object is not a small one, which a compressed file is: the rest is not read
+  // before its reader asks for it
+  assert.ok(s3.pulled <= 2 * MAX_SMALL_OBJECT_LIMIT, `${s3.pulled} bytes read`);
+  assert.equal(s3.open, 1);
+  assert.deepEqual(await buffer(stream), body.subarray(150));
+  assert.equal(s3.open, 0);
+  // The range was enough: no other request was sent
+  assert.equal(s3.openAtSend, 0);
+});
+
+test('a large object is not read whole to tell that it is not a small one', async () => {
+  const s3 = new Unsized();
+  const writer = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: null });
+  await writer.registerGeneration(1n);
+  await write(writer, 1n, Buffer.from(makeBody(1n, smallTail())));
+  // The writer remembers a small object, which is a large one by now, in a store which answers a range with all of it
+  const large = Buffer.from(makeBody(1n, randomBytes(256 * 1024)));
+  s3.objects.get(generationKey(1n, 1n))!.body = large;
+  s3.ignoreRanges = true;
+  s3.chunkSize = 1024;
+
+  const stream = await writer.openLtxFile({ level: 0, minTXID: 1n, maxTXID: 1n, offset: 150, size: 0 });
+  assert.ok(s3.pulled <= 4 * MAX_SMALL_OBJECT_LIMIT, `${s3.pulled} bytes read`);
+  assert.equal(s3.open, 1);
+  stream.destroy();
+  assert.equal(s3.open, 0);
+});
+
+test('a stream which is destroyed while it waits for the store closes its body at once', async () => {
+  const s3 = new Unsized();
+  const writer = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: null });
+  await writer.registerGeneration(1n);
+  await write(writer, 1n, Buffer.from(makeBody(1n, randomBytes(3 * MAX_SMALL_OBJECT_LIMIT))));
+  // The first chunk tells that the object is not a small one: the file is passed on as a stream
+  s3.chunkSize = 2 * MAX_SMALL_OBJECT_LIMIT;
+
+  for (const [offset, size] of [[0, 0], [150, 0]]) {
+    const stalled = new PassThrough();
+    s3.stalled = stalled;
+    const stream = await writer.openLtxFile({ level: 0, minTXID: 1n, maxTXID: 1n, offset, size });
+    const chunks = stream[Symbol.asyncIterator]();
+    assert.equal((await chunks.next()).done, false);
+    // The next chunk never comes
+    const waiting = chunks.next();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(stalled.destroyed, false);
+
+    stream.destroy();
+    assert.equal(stalled.destroyed, true, `offset ${offset}`);
+    await waiting.catch(() => {});
+  }
 });
 
 test('smallUploads.maxFileSize must be a positive integer', () => {
