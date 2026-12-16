@@ -435,13 +435,17 @@ directory:
   LRU cache which the replica clients of the process share:
   `fileKeyCacheSize` is its size, 10,000 files by default.
 - A level-0 file is uploaded in the smallest form the client has: with no
-  metadata when its name has the generation, and compressed (`LTXZ`, then the
-  file deflated) when that makes the object 172 bytes or less, which S3
-  answers sooner than a larger one. Only the file of a small transaction of a
-  small database is that small. Clients read both forms;
+  metadata when its name has the generation, and compressed (a zlib stream)
+  when that makes the object 172 bytes or less, which S3 answers sooner than a
+  larger one. Only the file of a small transaction of a small database is that
+  small: a file above 4,096 bytes is not compressed to find out. Clients read
+  both forms. The size a write or a listing reports for a file is the one of
+  its object, which is less than the file when it is compressed: read a file
+  to its end with a size of 0.
   `smallUploads: false` keeps the files as they are written locally, for a
-  bucket which something else reads. The size is the one measured on S3 in
-  us-east-1: `smallUploads: { limit }` sets another one, up to 4,096 bytes.
+  bucket which something else reads, and `smallUploads: { limit, maxFileSize }`
+  sets the two sizes: `limit` is the one measured on S3 in us-east-1, and is
+  at most 4,096 bytes.
 
 The file backend does not implement fenced writes.
 

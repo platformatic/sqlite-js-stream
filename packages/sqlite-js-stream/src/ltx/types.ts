@@ -127,6 +127,11 @@ export interface FileInfo {
   maxTXID: TXID;
   preApplyChecksum?: Checksum;
   postApplyChecksum?: Checksum;
+  /**
+   * The bytes the file takes in its store. A backend may store a file
+   * compressed: the size is then less than the length of the file, and never
+   * more. A file is read to its end with a size of 0, not with this one.
+   */
   size: number;
   createdAt: number; // ms since Unix epoch
   checksum?: Checksum;

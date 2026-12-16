@@ -250,11 +250,12 @@ export async function fetchPageIndexData(client: ReplicaClient, info: FileInfo):
     return b.subarray(relativeStart);
   }
 
+  // The read went to the end of the file, whose length it tells: `info.size` is less for a file stored compressed
   const f2 = await client.openLtxFile({
     level: info.level,
     minTXID: info.minTXID,
     maxTXID: info.maxTXID,
-    offset: info.size - TrailerSize - 8 - Number(size),
+    offset: offset + b.length - TrailerSize - 8 - Number(size),
     size: 0,
   });
   return readAll(f2);

@@ -8,15 +8,22 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { inflateRawSync } from 'node:zlib';
+import { inflateSync } from 'node:zlib';
 import { GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 
-import { fetchLtxHeader, marshalHeader, Replica, type FileInfo, type Header } from '@platformatic/sqlite-js-stream';
+import {
+  fetchLtxHeader,
+  marshalHeader,
+  Replica,
+  type FileInfo,
+  type Header,
+} from '@platformatic/sqlite-js-stream';
 
 import {
   S3ReplicaClient,
   MAX_SMALL_OBJECT_LIMIT,
   SMALL_OBJECT_LIMIT,
+  SMALL_UPLOAD_MAX_FILE_SIZE,
   type S3ReplicaClientOptions,
 } from '../src/index.ts';
 import { MemoryS3 } from './helpers/memory-s3.ts';
@@ -51,6 +58,11 @@ function smallTail(): Uint8Array {
   const tail = new Uint8Array(93);
   tail.set(randomBytes(30), 20);
   return tail;
+}
+
+/** Whether an object holds its file compressed: a zlib stream, where an LTX file starts with `LTX1`. */
+function isCompressed(body: Uint8Array): boolean {
+  return body[0] === 0x78 && Buffer.from(body.subarray(0, 4)).toString() !== 'LTX1';
 }
 
 async function* iter(body: Uint8Array): AsyncIterable<Uint8Array> {
@@ -107,13 +119,12 @@ test('the file of a small write is stored compressed, without metadata, as a sma
 
   const info = await write(writer, 1n, body);
 
-  // The file is what the caller wrote, whatever the store holds
-  assert.equal(info.size, body.length);
   const stored = s3.objects.get(generationKey(1n, 1n))!;
+  assert.equal(info.size, stored.body.length);
   assert.ok(stored.body.length <= SMALL_OBJECT_LIMIT, `${stored.body.length} bytes`);
   assert.deepEqual(stored.metadata, {});
-  assert.equal(stored.body.subarray(0, 4).toString(), 'LTXZ');
-  assert.deepEqual(inflateRawSync(stored.body.subarray(4)), Buffer.from(body));
+  assert.ok(isCompressed(stored.body));
+  assert.deepEqual(inflateSync(stored.body), Buffer.from(body));
 });
 
 test('a compressed file is read whole or by ranges of the file, by its writer and by another client', async () => {
@@ -190,7 +201,7 @@ test('the metadata of a file under its plain name counts towards the size of the
   const stored = s3.objects.get(plainKey(1n))!;
   assert.deepEqual(Object.keys(stored.metadata), ['ltx-timestamp']);
   assert.ok(stored.body.length + 26 <= SMALL_OBJECT_LIMIT);
-  assert.equal(stored.body.subarray(0, 4).toString(), 'LTXZ');
+  assert.ok(isCompressed(stored.body));
   assert.deepEqual(await read(unfenced, 1n), body);
   assert.deepEqual(await read(client(null), 1n, 100, 20), body.subarray(100, 120));
 
@@ -205,7 +216,7 @@ test('the metadata of a file under its plain name counts towards the size of the
   await fenced.registerGeneration(1n);
   await write(fenced, 2n, larger);
   const key = `b/other/ltx/0/${hex(2n)}-${hex(2n)}.g${hex(1n)}.ltx`;
-  assert.equal(s3.objects.get(key)!.body.subarray(0, 4).toString(), 'LTXZ');
+  assert.ok(isCompressed(s3.objects.get(key)!.body));
   assert.ok(s3.objects.get(key)!.body.length <= SMALL_OBJECT_LIMIT);
 });
 
@@ -244,7 +255,10 @@ test('smallUploads: false stores the files as they are, with their metadata, and
 
 test('smallUploads.limit is the size up to which a file is stored compressed, and no reader needs to know it', async () => {
   const { s3, client } = setup();
-  const body = Buffer.from(makeBody(1n, randomBytes(400)));
+  // 600 bytes which do not compress, in a file of 1,500
+  const tail = new Uint8Array(1400);
+  tail.set(randomBytes(600), 100);
+  const body = Buffer.from(makeBody(1n, tail));
 
   const writer = client(null);
   await writer.registerGeneration(1n);
@@ -252,17 +266,114 @@ test('smallUploads.limit is the size up to which a file is stored compressed, an
   assert.deepEqual(s3.objects.get(generationKey(1n, 1n))!.body, body);
 
   const larger = client(1n, { smallUploads: { limit: 1024 } });
-  await write(larger, 2n, Buffer.from(makeBody(2n, randomBytes(400))));
+  await write(larger, 2n, Buffer.from(makeBody(2n, tail)));
   const stored = s3.objects.get(generationKey(2n, 1n))!;
-  assert.equal(stored.body.subarray(0, 4).toString(), 'LTXZ');
+  assert.ok(isCompressed(stored.body));
   assert.ok(stored.body.length > SMALL_OBJECT_LIMIT && stored.body.length <= 1024, `${stored.body.length} bytes`);
 
   // A client with the default limit reads it, whole and by ranges, listed or not
-  const second = Buffer.from(inflateRawSync(stored.body.subarray(4)));
+  const second = inflateSync(stored.body);
   const reader = client(null);
-  assert.deepEqual(await read(reader, 2n, 450, 30), second.subarray(450, 480));
+  assert.deepEqual(await read(reader, 2n, 1200, 30), second.subarray(1200, 1230));
   assert.deepEqual(await read(reader, 2n), second);
   assert.deepEqual(await read(client(null), 2n), second);
+});
+
+test('a file above smallUploads.maxFileSize is not compressed, nor one which is a small object as it is', async () => {
+  const { s3, client } = setup();
+  const writer = client(null);
+  await writer.registerGeneration(1n);
+
+  // Zeros compress to a few bytes: only the size of the file keeps it from being compressed
+  const large = Buffer.from(makeBody(1n, new Uint8Array(SMALL_UPLOAD_MAX_FILE_SIZE)));
+  await write(writer, 1n, large);
+  assert.deepEqual(s3.objects.get(generationKey(1n, 1n))!.body, large);
+
+  await write(client(1n, { smallUploads: { maxFileSize: 2 * SMALL_UPLOAD_MAX_FILE_SIZE } }), 2n, large);
+  const stored = s3.objects.get(generationKey(2n, 1n))!;
+  assert.ok(isCompressed(stored.body));
+  assert.ok(stored.body.length <= SMALL_OBJECT_LIMIT, `${stored.body.length} bytes`);
+  assert.deepEqual(await read(client(null), 2n), large);
+
+  const small = Buffer.from(makeBody(3n, randomBytes(30)));
+  assert.ok(small.length <= SMALL_OBJECT_LIMIT);
+  await write(writer, 3n, small);
+  assert.deepEqual(s3.objects.get(generationKey(3n, 1n))!.body, small);
+});
+
+test('the size of a file is the one of its object, when it is written, listed and found again', async () => {
+  const { s3, client } = setup();
+  const writer = client(null);
+  await writer.registerGeneration(1n);
+  const bodies = [Buffer.from(makeBody(1n, smallTail())), Buffer.from(makeBody(2n, randomBytes(400)))];
+  const written = [await write(writer, 1n, bodies[0]), await write(writer, 2n, bodies[1])];
+  const sizes = [s3.objects.get(generationKey(1n, 1n))!.body.length, bodies[1].length];
+  assert.ok(sizes[0] < bodies[0].length);
+
+  const reader = client(null);
+  const listed: FileInfo[] = [];
+  for await (const info of reader.ltxFiles({ level: 0, seek: 0n, useMetadata: false })) listed.push(info);
+  const above = await reader.ltxFilesAbove!({ after: 0n, useMetadata: false });
+
+  assert.deepEqual(written.map((info) => info.size), sizes);
+  assert.deepEqual(listed.map((info) => info.size), sizes);
+  assert.deepEqual(above.map((info) => info.size), sizes);
+
+  // A file is read to its end with a size of 0, and its header by its own length: neither needs the listed size
+  for (let i = 0; i < bodies.length; i++) {
+    assert.deepEqual(await read(reader, listed[i].minTXID), bodies[i]);
+    assert.equal((await fetchLtxHeader(reader, listed[i])).minTXID, listed[i].minTXID);
+  }
+});
+
+test('a store which does not tell the size of an object has its files read all the same', async () => {
+  // An injected client, or a store which is not S3, may leave Content-Length and Content-Range out
+  class Unsized extends MemoryS3 {
+    async send(command: unknown): Promise<any> {
+      const res = await super.send(command);
+      if (command instanceof GetObjectCommand) {
+        delete res.ContentLength;
+        delete res.ContentRange;
+      }
+      return res;
+    }
+  }
+  const s3 = new Unsized();
+  const client = (generation: bigint | null): S3ReplicaClient =>
+    new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation });
+  const writer = client(null);
+  await writer.registerGeneration(1n);
+  const bodies = [
+    Buffer.from(makeBody(1n, smallTail())),
+    Buffer.from(makeBody(2n, randomBytes(400))),
+    Buffer.from(makeBody(3n, randomBytes(3 * MAX_SMALL_OBJECT_LIMIT))),
+  ];
+  for (let i = 0; i < bodies.length; i++) await write(writer, BigInt(i + 1), bodies[i]);
+  assert.ok(isCompressed(s3.objects.get(generationKey(1n, 1n))!.body));
+
+  for (const reader of [writer, client(null)]) {
+    for (let i = 0; i < bodies.length; i++) {
+      const txid = BigInt(i + 1);
+      assert.deepEqual(await read(reader, txid), bodies[i]);
+      assert.deepEqual(await read(reader, txid, 110, 40), bodies[i].subarray(110, 150));
+      assert.deepEqual(await read(reader, txid, 150), bodies[i].subarray(150));
+      assert.deepEqual(await read(reader, txid, bodies[i].length + 1, 10), Buffer.alloc(0));
+    }
+  }
+
+  // A reader which stops before the end of a plain file closes its body
+  const stream = await client(null).openLtxFile({ level: 0, minTXID: 3n, maxTXID: 3n, offset: 0, size: 0 });
+  const chunks = stream[Symbol.asyncIterator]();
+  assert.equal(Buffer.from((await chunks.next()).value).subarray(0, 4).toString(), 'LTX1');
+  await chunks.return!();
+  assert.ok(stream.destroyed);
+});
+
+test('smallUploads.maxFileSize must be a positive integer', () => {
+  for (const maxFileSize of [0, -1, 1.5, Number.NaN]) {
+    const options = { bucket: 'b', client: new MemoryS3(), smallUploads: { maxFileSize } };
+    assert.throws(() => new S3ReplicaClient(options), RangeError);
+  }
 });
 
 test('smallUploads.limit must be an integer from 1 to the largest limit', () => {
@@ -303,7 +414,7 @@ test('a file written again in the other form is read by a client which remembers
   // The same generation writes the transaction again, and the file is now a small one
   const small = Buffer.from(makeBody(1n, smallTail()));
   await write(client(1n), 1n, small);
-  assert.equal(s3.objects.get(generationKey(1n, 1n))!.body.subarray(0, 4).toString(), 'LTXZ');
+  assert.ok(isCompressed(s3.objects.get(generationKey(1n, 1n))!.body));
 
   // The reader takes the object for a large one: the answer to its range tells it otherwise
   sent();
@@ -333,7 +444,7 @@ test('a database whose small writes were uploaded compressed is restored', async
   // The first file has the whole database, the others one page each
   for (const txid of [2n, 3n, 4n]) {
     const stored = s3.objects.get(generationKey(txid, 1n))!;
-    assert.equal(stored.body.subarray(0, 4).toString(), 'LTXZ');
+    assert.ok(isCompressed(stored.body));
     assert.ok(stored.body.length <= SMALL_OBJECT_LIMIT, `${stored.body.length} bytes`);
   }
 

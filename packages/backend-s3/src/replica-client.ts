@@ -33,7 +33,7 @@
  */
 
 import { Readable } from 'node:stream';
-import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 
 import {
   S3Client,
@@ -106,7 +106,6 @@ export interface S3WriteLtxFilesOptions {
   concurrency?: number;
 }
 
-/** Configuration for {@link S3ReplicaClient}. */
 /** How the level-0 files are uploaded as small objects, see {@link S3ReplicaClientOptions.smallUploads}. */
 export interface SmallUploadsOptions {
   /**
@@ -116,8 +115,17 @@ export interface SmallUploadsOptions {
    * {@link MAX_SMALL_OBJECT_LIMIT}.
    */
   limit?: number;
+  /**
+   * The largest file, in bytes, which is compressed to see whether it fits
+   * in `limit`. The compression is synchronous, and is wasted on a file
+   * which does not fit: about 40 microseconds for 4 KiB which do not
+   * compress, and 1 ms for 64 KiB. Defaults to
+   * {@link SMALL_UPLOAD_MAX_FILE_SIZE}.
+   */
+  maxFileSize?: number;
 }
 
+/** Configuration for {@link S3ReplicaClient}. */
 export interface S3ReplicaClientOptions {
   /** S3 bucket name. Required. */
   bucket: string;
@@ -302,31 +310,86 @@ export const SMALL_OBJECT_LIMIT = 172;
  * The largest {@link SmallUploadsOptions.limit}. A reader does not know the
  * limit of the writer: it takes any level-0 object up to this size for one
  * which may be compressed, and reads it whole.
+ *
+ * It is a constant and not an option on purpose: every client of a bucket
+ * must agree on it. A reader with a smaller value than a writer would take a
+ * compressed file for a plain one.
  */
 export const MAX_SMALL_OBJECT_LIMIT = 4096;
 
-/** The most deflate shrinks its input: a larger file cannot fit, and is not compressed to find out. */
-const MAX_DEFLATE_RATIO = 1032;
+/** The default {@link SmallUploadsOptions.maxFileSize}: a page of SQLite, which holds the small writes. */
+export const SMALL_UPLOAD_MAX_FILE_SIZE = 4096;
 
-/** The first bytes of a file stored compressed: `LTXZ`, where an LTX file starts with `LTX1`. */
-const COMPRESSED_MAGIC = Buffer.from('LTXZ');
+/** The length of the header of a zlib stream. It tells a compressed file from an LTX file, which starts with `LTX1`. */
+const ZLIB_HEADER_SIZE = 2;
 
-/** The compressed form of an LTX file: the magic, then the file deflated, with no zlib header. */
+/** The compressed form of an LTX file: a zlib stream, whose header and checksum take 6 bytes. */
 function compressFile(bytes: Uint8Array): Uint8Array {
-  return Buffer.concat([COMPRESSED_MAGIC, deflateRawSync(bytes, { level: 9 })]);
+  return deflateSync(bytes, { level: 9 });
+}
+
+/** Whether the bytes of an object start as a zlib stream does: deflate, a window of 32 KiB, and a valid check. */
+function isCompressed(bytes: Uint8Array): boolean {
+  return bytes.length >= ZLIB_HEADER_SIZE && bytes[0] === 0x78 && ((bytes[0] << 8) | bytes[1]) % 31 === 0;
 }
 
 /** The LTX file of a level-0 object, which holds it as it is or compressed. */
 function expandFile(bytes: Uint8Array): Uint8Array {
-  const magic = COMPRESSED_MAGIC.length;
-  if (bytes.length < magic || COMPRESSED_MAGIC.compare(bytes, 0, magic) !== 0) return bytes;
-  return inflateRawSync(bytes.subarray(magic));
+  return isCompressed(bytes) ? inflateSync(bytes) : bytes;
 }
 
-/** The range `offset`, `size` of a file read whole, where a zero size reads to its end. */
+/** The same bytes as a `Buffer`, which the readers of a file expect, without a copy. */
+function asBuffer(bytes: Uint8Array): Buffer {
+  return Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+/**
+ * The file of a level-0 object whose size the store did not tell: its first
+ * bytes tell whether it is compressed. A file which is not is passed on as
+ * it comes, without being held in memory.
+ */
+async function expandUnsized(body: unknown): Promise<Readable> {
+  if (body instanceof Uint8Array) return Readable.from([asBuffer(expandFile(body))]);
+
+  const chunks = (body as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
+  const read: Uint8Array[] = [];
+  let length = 0;
+  let ended = false;
+  const readUpTo = async (wanted: number): Promise<Buffer> => {
+    while (length < wanted && !ended) {
+      const next = await chunks.next();
+      if (next.done) ended = true;
+      else {
+        read.push(next.value);
+        length += next.value.length;
+      }
+    }
+    return Buffer.concat(read);
+  };
+
+  const head = await readUpTo(ZLIB_HEADER_SIZE);
+  if (isCompressed(head)) return Readable.from([asBuffer(expandFile(await readUpTo(Infinity)))]);
+
+  const rest = async function* (): AsyncGenerator<Uint8Array> {
+    try {
+      yield head;
+      for (let next = await chunks.next(); !next.done; next = await chunks.next()) yield next.value;
+    } finally {
+      // The reader may stop before the end: the body is then closed with it
+      await chunks.return?.();
+    }
+  };
+  return Readable.from(rest());
+}
+
+/**
+ * The range `offset`, `size` of a file read whole, where a zero size reads to
+ * its end. The bytes are there already: they are a stream because that is
+ * what {@link ReplicaClient.openLtxFile} answers with, for a file of any size.
+ */
 function filePart(file: Uint8Array, offset: number, size: number): Readable {
   if (offset >= file.length) return Readable.from([]);
-  return Readable.from([Buffer.from(file.subarray(offset, size > 0 ? offset + size : file.length))]);
+  return Readable.from([asBuffer(file.subarray(offset, size > 0 ? offset + size : file.length))]);
 }
 
 /** The bytes the metadata of an object takes of {@link SmallUploadsOptions.limit}. */
@@ -527,6 +590,8 @@ export class S3ReplicaClient implements ReplicaClient {
   private readonly smallUploads: boolean;
   /** The size up to which an object is a small one for the store. */
   private readonly smallObjectLimit: number;
+  /** The largest file which is compressed to see whether it fits. */
+  private readonly smallUploadMaxFileSize: number;
   /**
    * Where the level-0 files this client listed or wrote are: the generation
    * in the name of each, `null` for a name without one. A range has one
@@ -571,11 +636,17 @@ export class S3ReplicaClient implements ReplicaClient {
     }
     this.fileKeyCacheSize = fileKeyCacheSize;
     this.smallUploads = opts.smallUploads !== false;
-    const limit = (typeof opts.smallUploads === 'object' ? opts.smallUploads.limit : undefined) ?? SMALL_OBJECT_LIMIT;
+    const small = typeof opts.smallUploads === 'object' ? opts.smallUploads : {};
+    const limit = small.limit ?? SMALL_OBJECT_LIMIT;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_SMALL_OBJECT_LIMIT) {
       throw new RangeError(`smallUploads.limit must be an integer from 1 to ${MAX_SMALL_OBJECT_LIMIT}, got ${limit}`);
     }
     this.smallObjectLimit = limit;
+    const maxFileSize = small.maxFileSize ?? SMALL_UPLOAD_MAX_FILE_SIZE;
+    if (!Number.isSafeInteger(maxFileSize) || maxFileSize < 1) {
+      throw new RangeError(`smallUploads.maxFileSize must be a positive integer, got ${maxFileSize}`);
+    }
+    this.smallUploadMaxFileSize = maxFileSize;
   }
 
   type(): string {
@@ -1175,8 +1246,10 @@ export class S3ReplicaClient implements ReplicaClient {
       // A zero offset/size is a full read; no HeadObject round-trip needed.
       if (opts.offset === 0 && opts.size === 0) {
         const res = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }));
-        if (opts.level !== 0 || (res.ContentLength ?? Infinity) > MAX_SMALL_OBJECT_LIMIT) return res.Body as Readable;
-        return Readable.from([Buffer.from(expandFile(await readBody(res.Body)))]);
+        if (opts.level !== 0) return res.Body as Readable;
+        if (res.ContentLength === undefined) return await expandUnsized(res.Body);
+        if (res.ContentLength > MAX_SMALL_OBJECT_LIMIT) return res.Body as Readable;
+        return Readable.from([asBuffer(expandFile(await readBody(res.Body)))]);
       }
 
       // A file known to be a small object costs one request
@@ -1223,12 +1296,18 @@ export class S3ReplicaClient implements ReplicaClient {
       return file === null ? Readable.from([]) : filePart(file, opts.offset, opts.size);
     }
 
-    const total = opts.level === 0 ? totalSize(res.ContentRange) : null;
-    if (total === null || total > MAX_SMALL_OBJECT_LIMIT) return res.Body as Readable;
-    // A small object, which may be compressed: its body is read to free the connection, then the object whole
-    await readBody(res.Body);
+    if (opts.level !== 0) return res.Body as Readable;
+    const total = totalSize(res.ContentRange);
+    if (total !== null && total > MAX_SMALL_OBJECT_LIMIT) return res.Body as Readable;
+
+    // A small object, which may be compressed, or one whose size the store did not tell: it is asked for whole
     const file = await this.readSmallFile(key);
-    if (file === null) throw new Error(`object ${key} changed size while it was read`);
+    if (file === null) {
+      if (total === null) return res.Body as Readable;
+      throw new Error(`object ${key} changed size while it was read`);
+    }
+    // The range which was answered is not needed: it is read to its end, which frees its connection
+    await readBody(res.Body);
     return filePart(file, opts.offset, opts.size);
   }
 
@@ -1460,10 +1539,12 @@ export class S3ReplicaClient implements ReplicaClient {
         accLen = 0;
       }
       let buf = uploadId === null ? concatBytes(acc) : null;
-      // Stored compressed only where it makes the object a small one: any other file is read by ranges
+      // Stored compressed only where that makes the object a small one, which it is not already: any other file is
+      // read by ranges. A file above `maxFileSize` is not compressed to find out.
       const room = this.smallObjectLimit - metadataSize(metadataFor(timestamp));
-      if (buf !== null && opts.level === 0 && this.smallUploads && buf.length <= room * MAX_DEFLATE_RATIO) {
-        const compressed = compressFile(buf);
+      const tried = this.smallUploads && opts.level === 0 && buf !== null;
+      if (tried && buf!.length > room && buf!.length <= this.smallUploadMaxFileSize) {
+        const compressed = compressFile(buf!);
         if (compressed.length <= room) buf = compressed;
       }
       const stored = buf;
@@ -1506,7 +1587,8 @@ export class S3ReplicaClient implements ReplicaClient {
         level: opts.level,
         minTXID: opts.minTXID,
         maxTXID: opts.maxTXID,
-        size,
+        // The size of the object, as a listing reports it: less than the file when it is stored compressed
+        size: stored === null ? size : stored.length,
         createdAt: timestamp,
       };
 
@@ -1520,7 +1602,7 @@ export class S3ReplicaClient implements ReplicaClient {
         // Written again by this generation, the file holds the same transactions: it replaces itself.
         await commit({});
         completed = true;
-        this.rememberFile(opts.minTXID, opts.maxTXID, generation, stored === null ? size : stored.length);
+        this.rememberFile(opts.minTXID, opts.maxTXID, generation, info.size);
         if (acknowledge) await this.assertGenerationOf(generation);
         return info;
       }

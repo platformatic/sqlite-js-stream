@@ -10,6 +10,7 @@ export {
   S3ReplicaClient,
   SMALL_OBJECT_LIMIT,
   MAX_SMALL_OBJECT_LIMIT,
+  SMALL_UPLOAD_MAX_FILE_SIZE,
   newReplicaClientFromURL,
   isFenced,
   GenerationMetadataKey,
