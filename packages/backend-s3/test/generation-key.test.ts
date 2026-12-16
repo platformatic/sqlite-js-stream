@@ -294,3 +294,45 @@ test('a name with a generation is one of a level-0 file only', async () => {
   assert.deepEqual(await listed(writer, 1), []);
   assert.equal(await writer.maxTXID(), 1n);
 });
+
+test('the keys of the level-0 files are remembered in one cache, least recently used first out', async () => {
+  const s3 = new MemoryS3();
+  let lists = 0;
+  s3.onSend = (command) => {
+    if (command instanceof ListObjectsV2Command) lists++;
+  };
+  const client = (): S3ReplicaClient =>
+    new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 1n, fileKeyCacheSize: 2 });
+  const writer = client();
+  await writer.registerGeneration(1n);
+  for (const txid of [1n, 2n, 3n]) await write(writer, txid, Number(txid));
+
+  // The last two files are remembered, the first one is looked for
+  lists = 0;
+  assert.equal(await mark(writer, 3n), 3);
+  assert.equal(await mark(writer, 2n), 2);
+  assert.equal(lists, 0);
+  assert.equal(await mark(writer, 1n), 1);
+  assert.equal(lists, 1);
+
+  // Reading file 1 took the place of file 3, the least recently used
+  lists = 0;
+  assert.equal(await mark(writer, 2n), 2);
+  assert.equal(lists, 0);
+  assert.equal(await mark(writer, 3n), 3);
+  assert.equal(lists, 1);
+
+  // Another replica client with the same size shares the room, not the entries
+  const other = client();
+  lists = 0;
+  assert.equal(await mark(other, 3n), 3);
+  assert.equal(lists, 1);
+  assert.equal(await mark(writer, 1n), 1);
+  assert.equal(lists, 2);
+});
+
+test('fileKeyCacheSize must be a positive integer', () => {
+  for (const fileKeyCacheSize of [0, -1, 1.5, Number.NaN]) {
+    assert.throws(() => new S3ReplicaClient({ bucket: 'b', client: new MemoryS3(), fileKeyCacheSize }), RangeError);
+  }
+});

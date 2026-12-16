@@ -222,6 +222,9 @@ importers:
       '@platformatic/sqlite-js-stream':
         specifier: workspace:*
         version: link:../sqlite-js-stream
+      mnemonist:
+        specifier: ^0.40.8
+        version: 0.40.8
       undici:
         specifier: ^8.14.1
         version: 8.14.1
@@ -1404,6 +1407,9 @@ packages:
   minimatch@3.1.5:
     resolution: {integrity: sha512-VgjWUsnnT6n+NUk6eZq77zeFdpW2LWDzP6zFGrCbHXiYNul5Dzqk2HHQ5uFH2DNW5Xbp8+jVzaeNt94ssEEl4w==}
 
+  mnemonist@0.40.8:
+    resolution: {integrity: sha512-tebbu8e/W45Nz7USfGcmnHUiOcNsXa9Mow8eb0UPwOk3gu6grw0/2+SefXBJCgDQpE9mdn7dNUMJBra9mcRUVw==}
+
   ms@2.1.3:
     resolution: {integrity: sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==}
 
@@ -1420,6 +1426,9 @@ packages:
     hasBin: true
     peerDependencies:
       eslint: ^9.22.0 || ^10.0.0
+
+  obliterator@2.0.5:
+    resolution: {integrity: sha512-42CPE9AhahZRsMNslczq0ctAEtqk8Eka26QofnqC346BZdHDySk3LWka23LI7ULIw11NmltpiLagIq8gBozxTw==}
 
   obug@3.0.0:
     resolution: {integrity: sha512-5vvB5+W7ePv+p3uqxi+RcW1XAzLW0/hxt3/4X4Lc4qHudzOhmBiBwOY6DRob4WnanAEGvNcLjF+KNOufrUoEQw==}
@@ -2746,6 +2755,10 @@ snapshots:
     dependencies:
       brace-expansion: 1.1.22
 
+  mnemonist@0.40.8:
+    dependencies:
+      obliterator: 2.0.5
+
   ms@2.1.3: {}
 
   mute-stream@3.0.0: {}
@@ -2768,6 +2781,8 @@ snapshots:
       - supports-color
       - ts-declaration-location
       - typescript
+
+  obliterator@2.0.5: {}
 
   obug@3.0.0: {}
 

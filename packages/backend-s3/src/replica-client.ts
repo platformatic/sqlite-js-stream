@@ -69,6 +69,8 @@ import {
   type WriteLTXFileOptions,
 } from '@platformatic/sqlite-js-stream';
 
+import { LRUMapWithDelete } from 'mnemonist';
+
 import { DirectRequests, type DirectRequestsOptions } from './direct.ts';
 import { isConditionalConflict, isNotFound, isPreconditionFailed, readBody } from './util.ts';
 
@@ -149,6 +151,18 @@ export interface S3ReplicaClientOptions {
    * still reads or writes.
    */
   generationInKey?: boolean;
+  /**
+   * The most level-0 files whose key is remembered, the least recently used
+   * one being forgotten first. Reading a file a client listed or wrote then
+   * needs no request to find its key, where a file which is not remembered
+   * costs a listing of its TXID range.
+   *
+   * The cache belongs to the process, not to the replica client: the replica
+   * clients of the same size share its room, each with its own entries, so
+   * that a process with thousands of replicas keeps one bounded cache and not
+   * one for each. Defaults to 10,000, about 1 MB when full.
+   */
+  fileKeyCacheSize?: number;
   /**
    * Fenced-write generation, or `null` (the default) to disable fencing. Set
    * by {@link S3ReplicaClient.registerGeneration}; when set, uploads and
@@ -326,8 +340,21 @@ function sameGenerationObject(
 /** The name of a level-0 file written under a generation, see {@link S3ReplicaClientOptions.generationInKey}. */
 const GENERATION_NAME_RE = /^([0-9a-f]{16}-[0-9a-f]{16})\.g([0-9a-f]{16})\.ltx$/;
 
-/** The most level-0 files whose key a client remembers. */
-const FILE_KEY_CACHE_SIZE = 10_000;
+/** The most level-0 files whose key is remembered, see {@link S3ReplicaClientOptions.fileKeyCacheSize}. */
+const DEFAULT_FILE_KEY_CACHE_SIZE = 10_000;
+
+/** The generation in the name of a level-0 file, `null` for a name without one, by replica client and file name. */
+type FileKeyCache = LRUMapWithDelete<string, bigint | null>;
+
+/**
+ * The caches, by their size: the replica clients of a process which ask for
+ * the same size share one. A cache is made when a replica client first
+ * remembers a file, as it is allocated whole.
+ */
+const fileKeyCaches = new Map<number, FileKeyCache>();
+
+/** Tells the entries of a replica client from those of the others in a shared cache. */
+let nextCacheId = 0;
 
 /** Returns `{minTXID}-{maxTXID}.g{generation}.ltx`. */
 function formatGenerationName(minTXID: bigint, maxTXID: bigint, generation: bigint): string {
@@ -422,7 +449,20 @@ export class S3ReplicaClient implements ReplicaClient {
    * visible file, but a superseded writer may have left another one under
    * its own generation, and the range alone does not tell which is which.
    */
-  private readonly fileGenerations = new Map<string, bigint | null>();
+  private get fileGenerations(): FileKeyCache | undefined {
+    return fileKeyCaches.get(this.fileKeyCacheSize);
+  }
+  /**
+   * The entry of a level-0 file in {@link fileGenerations}. The cache is
+   * shared, its entries are not: what a replica client remembers is what it
+   * listed or wrote itself, and a writer which was superseded remembers files
+   * which are not part of the replica.
+   */
+  private cacheKey(minTXID: bigint, maxTXID: bigint): string {
+    return `${this.cacheId}/${formatFilename(minTXID, maxTXID)}`;
+  }
+  private readonly cacheId = nextCacheId++;
+  private readonly fileKeyCacheSize: number;
   /** Whether the bucket check of {@link init} succeeded. */
   private bucketChecked = false;
   /** The bucket check in flight, shared by the calls which overlap it. */
@@ -441,6 +481,11 @@ export class S3ReplicaClient implements ReplicaClient {
         ? null
         : DirectRequests.for(this.client, opts.directRequests === true ? {} : opts.directRequests);
     this.generationInKey = opts.generationInKey ?? true;
+    const fileKeyCacheSize = opts.fileKeyCacheSize ?? DEFAULT_FILE_KEY_CACHE_SIZE;
+    if (!Number.isSafeInteger(fileKeyCacheSize) || fileKeyCacheSize < 1) {
+      throw new RangeError(`fileKeyCacheSize must be a positive integer, got ${fileKeyCacheSize}`);
+    }
+    this.fileKeyCacheSize = fileKeyCacheSize;
   }
 
   type(): string {
@@ -495,8 +540,12 @@ export class S3ReplicaClient implements ReplicaClient {
 
   /** Remembers where a level-0 file which is part of the replica is. */
   private rememberFile(minTXID: bigint, maxTXID: bigint, generation: bigint | null): void {
-    if (this.fileGenerations.size >= FILE_KEY_CACHE_SIZE) this.fileGenerations.clear();
-    this.fileGenerations.set(formatFilename(minTXID, maxTXID), generation);
+    let cache = this.fileGenerations;
+    if (cache === undefined) {
+      cache = new LRUMapWithDelete(this.fileKeyCacheSize);
+      fileKeyCaches.set(this.fileKeyCacheSize, cache);
+    }
+    cache.set(this.cacheKey(minTXID, maxTXID), generation);
   }
 
   /**
@@ -510,7 +559,7 @@ export class S3ReplicaClient implements ReplicaClient {
     const plain = this.fileKey(level, minTXID, maxTXID);
     if (level !== 0) return plain;
     const name = formatFilename(minTXID, maxTXID);
-    const known = this.fileGenerations.get(name);
+    const known = this.fileGenerations?.get(this.cacheKey(minTXID, maxTXID));
     if (known !== undefined) return known === null ? plain : this.generationFileKey(minTXID, maxTXID, known);
 
     const prefix = this.levelPrefix(0);
@@ -1441,7 +1490,7 @@ export class S3ReplicaClient implements ReplicaClient {
     const objects: Array<{ Key: string }> = [];
     for (const info of infos) {
       objects.push({ Key: await this.resolveKey(info.level, info.minTXID, info.maxTXID) });
-      if (info.level === 0) this.fileGenerations.delete(formatFilename(info.minTXID, info.maxTXID));
+      if (info.level === 0) this.fileGenerations?.delete(this.cacheKey(info.minTXID, info.maxTXID));
     }
     for (let i = 0; i < objects.length; i += 1000) {
       await this.assertGeneration();

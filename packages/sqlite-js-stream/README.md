@@ -426,6 +426,9 @@ directory:
   other levels keep the names and the conditional writes above. Clients read
   both names; `generationInKey: false` keeps the plain names for level 0 too,
   for a bucket which a version before 0.11.0 still reads or writes.
+  The keys of the level-0 files a client listed or wrote are remembered in an
+  LRU cache which the replica clients of the process share:
+  `fileKeyCacheSize` is its size, 10,000 files by default.
 
 The file backend does not implement fenced writes.
 
