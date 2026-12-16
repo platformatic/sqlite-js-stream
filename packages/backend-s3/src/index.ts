@@ -8,6 +8,7 @@
 
 export {
   S3ReplicaClient,
+  SMALL_OBJECT_LIMIT,
   newReplicaClientFromURL,
   isFenced,
   GenerationMetadataKey,

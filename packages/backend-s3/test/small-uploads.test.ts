@@ -1,0 +1,302 @@
+// The small form of a level-0 upload: no metadata under a name with the generation, and the file compressed when
+// that makes the object a small one.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { buffer } from 'node:stream/consumers';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { inflateRawSync } from 'node:zlib';
+import { GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
+
+import { fetchLtxHeader, marshalHeader, Replica, type FileInfo, type Header } from '@platformatic/sqlite-js-stream';
+
+import { S3ReplicaClient, SMALL_OBJECT_LIMIT, type S3ReplicaClientOptions } from '../src/index.ts';
+import { MemoryS3 } from './helpers/memory-s3.ts';
+import { createWALDB } from './helpers/db.ts';
+
+/** An LTX header followed by `tail`: a header is 100 bytes, most of them zeros. */
+function makeBody(txID: bigint, tail: Uint8Array): Uint8Array {
+  const hdr: Header = {
+    version: 3,
+    flags: 0,
+    pageSize: 4096,
+    commit: 1,
+    minTXID: txID,
+    maxTXID: txID,
+    timestamp: 1700000000000n,
+    preApplyChecksum: 0n,
+    walOffset: 0n,
+    walSize: 0n,
+    walSalt1: 0,
+    walSalt2: 0,
+    nodeID: 0n,
+  };
+  const head = marshalHeader(hdr);
+  const out = new Uint8Array(head.length + tail.length);
+  out.set(head);
+  out.set(tail, head.length);
+  return out;
+}
+
+/** A tail which compresses, as the page of a small write does. */
+function smallTail(): Uint8Array {
+  const tail = new Uint8Array(93);
+  tail.set(randomBytes(30), 20);
+  return tail;
+}
+
+async function* iter(body: Uint8Array): AsyncIterable<Uint8Array> {
+  yield body;
+}
+
+function write(client: S3ReplicaClient, txid: bigint, body: Uint8Array): Promise<FileInfo> {
+  return client.writeLtxFile({ level: 0, minTXID: txid, maxTXID: txid }, iter(body));
+}
+
+async function read(client: S3ReplicaClient, txid: bigint, offset = 0, size = 0, level = 0): Promise<Buffer> {
+  return buffer(await client.openLtxFile({ level, minTXID: txid, maxTXID: txid, offset, size }));
+}
+
+function hex(n: bigint): string {
+  return n.toString(16).padStart(16, '0');
+}
+
+function generationKey(txid: bigint, generation: bigint): string {
+  return `b/db/ltx/0/${hex(txid)}-${hex(txid)}.g${hex(generation)}.ltx`;
+}
+
+function plainKey(txid: bigint, level = 0): string {
+  return `b/db/ltx/${level}/${hex(txid)}-${hex(txid)}.ltx`;
+}
+
+function setup(): {
+  s3: MemoryS3;
+  client: (generation: bigint | null, opts?: Partial<S3ReplicaClientOptions>) => S3ReplicaClient;
+  sent: () => unknown[];
+} {
+  const s3 = new MemoryS3();
+  let commands: unknown[] = [];
+  s3.onSend = (command) => {
+    commands.push(command);
+  };
+  return {
+    s3,
+    client: (generation, opts = {}) => new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation, ...opts }),
+    sent: () => {
+      const out = commands;
+      commands = [];
+      return out;
+    },
+  };
+}
+
+test('the file of a small write is stored compressed, without metadata, as a small object', async () => {
+  const { s3, client } = setup();
+  const writer = client(null);
+  await writer.registerGeneration(1n);
+  const body = makeBody(1n, smallTail());
+  assert.ok(body.length > SMALL_OBJECT_LIMIT);
+
+  const info = await write(writer, 1n, body);
+
+  // The file is what the caller wrote, whatever the store holds
+  assert.equal(info.size, body.length);
+  const stored = s3.objects.get(generationKey(1n, 1n))!;
+  assert.ok(stored.body.length <= SMALL_OBJECT_LIMIT, `${stored.body.length} bytes`);
+  assert.deepEqual(stored.metadata, {});
+  assert.equal(stored.body.subarray(0, 4).toString(), 'LTXZ');
+  assert.deepEqual(inflateRawSync(stored.body.subarray(4)), Buffer.from(body));
+});
+
+test('a compressed file is read whole or by ranges of the file, by its writer and by another client', async () => {
+  const { client, sent } = setup();
+  const writer = client(null);
+  await writer.registerGeneration(1n);
+  const body = Buffer.from(makeBody(1n, smallTail()));
+  await write(writer, 1n, body);
+
+  for (const reader of [writer, client(null)]) {
+    assert.deepEqual(await read(reader, 1n), body);
+    assert.deepEqual(await read(reader, 1n, 0, 100), body.subarray(0, 100));
+    assert.deepEqual(await read(reader, 1n, 120, 30), body.subarray(120, 150));
+    // An open range reads to the end of the file, a range past it is cut, and one which starts past it is empty
+    assert.deepEqual(await read(reader, 1n, 150), body.subarray(150));
+    assert.deepEqual(await read(reader, 1n, 180, 100), body.subarray(180));
+    assert.deepEqual(await read(reader, 1n, body.length + 5, 10), Buffer.alloc(0));
+    const header = await fetchLtxHeader(reader, { level: 0, minTXID: 1n, maxTXID: 1n, size: 0, createdAt: 0 });
+    assert.equal(header.minTXID, 1n);
+  }
+
+  // A range of a file known to be a small object costs one request
+  sent();
+  await read(writer, 1n, 120, 30);
+  const commands = sent();
+  assert.equal(commands.length, 1);
+  assert.ok(commands[0] instanceof GetObjectCommand);
+  assert.equal(commands[0].input.Range, undefined);
+});
+
+test('a reader which lists the files reads the compressed ones', async () => {
+  const { client } = setup();
+  const writer = client(null);
+  await writer.registerGeneration(1n);
+  const bodies = [Buffer.from(makeBody(1n, smallTail())), Buffer.from(makeBody(2n, randomBytes(400)))];
+  await write(writer, 1n, bodies[0]);
+  await write(writer, 2n, bodies[1]);
+
+  const reader = client(null);
+  const listed: bigint[] = [];
+  for await (const info of reader.ltxFiles({ level: 0, seek: 0n, useMetadata: false })) listed.push(info.maxTXID);
+
+  assert.deepEqual(listed, [1n, 2n]);
+  assert.deepEqual(await read(reader, 1n, 110, 20), bodies[0].subarray(110, 130));
+  assert.deepEqual(await read(reader, 2n, 110, 20), bodies[1].subarray(110, 130));
+  assert.deepEqual(await read(reader, 2n), bodies[1]);
+});
+
+test('a file which does not fit in a small object is stored as it is', async () => {
+  const { s3, client, sent } = setup();
+  const writer = client(null);
+  await writer.registerGeneration(1n);
+  const body = Buffer.from(makeBody(1n, randomBytes(400)));
+
+  await write(writer, 1n, body);
+
+  const stored = s3.objects.get(generationKey(1n, 1n))!;
+  assert.deepEqual(stored.body, body);
+  assert.deepEqual(stored.metadata, {});
+
+  // Its ranges are those of the object: one request, with the range
+  sent();
+  assert.deepEqual(await read(writer, 1n, 200, 50), body.subarray(200, 250));
+  const commands = sent();
+  assert.equal(commands.length, 1);
+  assert.ok(commands[0] instanceof GetObjectCommand);
+  assert.equal(commands[0].input.Range, 'bytes=200-249');
+});
+
+test('the metadata of a file under its plain name counts towards the size of the object', async () => {
+  const { s3, client } = setup();
+
+  // Without fencing: the timestamp, 26 bytes of name and value
+  const unfenced = client(null);
+  const body = Buffer.from(makeBody(1n, smallTail()));
+  await write(unfenced, 1n, body);
+  const stored = s3.objects.get(plainKey(1n))!;
+  assert.deepEqual(Object.keys(stored.metadata), ['ltx-timestamp']);
+  assert.ok(stored.body.length + 26 <= SMALL_OBJECT_LIMIT);
+  assert.equal(stored.body.subarray(0, 4).toString(), 'LTXZ');
+  assert.deepEqual(await read(unfenced, 1n), body);
+  assert.deepEqual(await read(client(null), 1n, 100, 20), body.subarray(100, 120));
+
+  // A file which fits compressed, but not with its metadata, is stored as it is
+  const tail = new Uint8Array(200);
+  tail.set(randomBytes(118), 10);
+  const larger = Buffer.from(makeBody(2n, tail));
+  await write(unfenced, 2n, larger);
+  assert.deepEqual(s3.objects.get(plainKey(2n))!.body, larger);
+
+  const fenced = client(null, { prefix: 'other' });
+  await fenced.registerGeneration(1n);
+  await write(fenced, 2n, larger);
+  const key = `b/other/ltx/0/${hex(2n)}-${hex(2n)}.g${hex(1n)}.ltx`;
+  assert.equal(s3.objects.get(key)!.body.subarray(0, 4).toString(), 'LTXZ');
+  assert.ok(s3.objects.get(key)!.body.length <= SMALL_OBJECT_LIMIT);
+});
+
+test('the files of the other levels are stored as they are', async () => {
+  const { s3, client } = setup();
+  const writer = client(null);
+  await writer.registerGeneration(1n);
+  const body = Buffer.from(makeBody(1n, smallTail()));
+
+  await writer.writeLtxFile({ level: 1, minTXID: 1n, maxTXID: 1n }, iter(body));
+
+  const stored = s3.objects.get(plainKey(1n, 1))!;
+  assert.deepEqual(stored.body, body);
+  assert.equal(stored.metadata['ltx-generation'], '1');
+  assert.deepEqual(await read(writer, 1n, 100, 20, 1), body.subarray(100, 120));
+});
+
+test('smallUploads: false stores the files as they are, with their metadata, and still reads the compressed ones', async () => {
+  const { s3, client } = setup();
+  const writer = client(null);
+  await writer.registerGeneration(1n);
+  const first = Buffer.from(makeBody(1n, smallTail()));
+  await write(writer, 1n, first);
+
+  const plain = client(1n, { smallUploads: false });
+  const second = Buffer.from(makeBody(2n, smallTail()));
+  await write(plain, 2n, second);
+
+  const stored = s3.objects.get(generationKey(2n, 1n))!;
+  assert.deepEqual(stored.body, second);
+  assert.equal(stored.metadata['ltx-generation'], '1');
+  assert.equal(stored.metadata['ltx-timestamp'], '1700000000000');
+  assert.deepEqual(await read(plain, 1n), first);
+  assert.deepEqual(await read(plain, 1n, 130, 10), first.subarray(130, 140));
+});
+
+test('a file written again in the other form is read by a client which remembers the first one', async () => {
+  const { s3, client, sent } = setup();
+  const writer = client(null);
+  await writer.registerGeneration(1n);
+  const large = Buffer.from(makeBody(1n, randomBytes(400)));
+  await write(writer, 1n, large);
+  const reader = client(null);
+  assert.deepEqual(await read(reader, 1n, 100, 20), large.subarray(100, 120));
+
+  // The same generation writes the transaction again, and the file is now a small one
+  const small = Buffer.from(makeBody(1n, smallTail()));
+  await write(client(1n), 1n, small);
+  assert.equal(s3.objects.get(generationKey(1n, 1n))!.body.subarray(0, 4).toString(), 'LTXZ');
+
+  // The reader takes the object for a large one: the answer to its range tells it otherwise
+  sent();
+  assert.deepEqual(await read(reader, 1n, 100, 20), small.subarray(100, 120));
+  assert.deepEqual(await read(reader, 1n, 185, 20), small.subarray(185));
+  const commands = sent();
+  assert.equal(commands.filter((command) => command instanceof ListObjectsV2Command).length, 0);
+  assert.equal(commands.length, 4);
+});
+
+test('a database whose small writes were uploaded compressed is restored', async (t) => {
+  const { s3, client } = setup();
+  const source = createWALDB(['a', 'b', 'c']);
+  const writer = client(null);
+  await writer.registerGeneration(1n);
+  const replica = new Replica(source.path, writer);
+  t.after(() => replica.close());
+  t.after(() => source.close());
+
+  await replica.sync();
+  const insert = source.db.prepare('INSERT INTO t (name) VALUES (?)');
+  for (const name of ['d', 'e', 'f']) {
+    insert.run(name);
+    await replica.sync();
+  }
+
+  // The first file has the whole database, the others one page each
+  for (const txid of [2n, 3n, 4n]) {
+    const stored = s3.objects.get(generationKey(txid, 1n))!;
+    assert.equal(stored.body.subarray(0, 4).toString(), 'LTXZ');
+    assert.ok(stored.body.length <= SMALL_OBJECT_LIMIT, `${stored.body.length} bytes`);
+  }
+
+  const outDir = mkdtempSync(join(tmpdir(), 'sqlite-js-stream-small-'));
+  t.after(() => rmSync(outDir, { recursive: true, force: true }));
+  const outPath = join(outDir, 'restored.db');
+  const restorer = new Replica(outPath, client(null));
+  t.after(() => restorer.close());
+  await restorer.restore({ outputPath: outPath });
+
+  const restored = new DatabaseSync(outPath);
+  const names = (restored.prepare('SELECT name FROM t ORDER BY id').all() as Array<{ name: string }>).map((row) => row.name);
+  const integrity = (restored.prepare('PRAGMA integrity_check').get() as { integrity_check: string }).integrity_check;
+  restored.close();
+  assert.deepEqual(names, ['a', 'b', 'c', 'd', 'e', 'f']);
+  assert.equal(integrity, 'ok');
+});

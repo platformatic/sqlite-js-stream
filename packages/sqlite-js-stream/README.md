@@ -433,6 +433,13 @@ directory:
   The keys of the level-0 files a client listed or wrote are remembered in an
   LRU cache which the replica clients of the process share:
   `fileKeyCacheSize` is its size, 10,000 files by default.
+- A level-0 file is uploaded in the smallest form the client has: with no
+  metadata when its name has the generation, and compressed (`LTXZ`, then the
+  file deflated) when that makes the object 172 bytes or less, which S3
+  answers sooner than a larger one. Only the file of a small transaction of a
+  small database is that small. Clients read both forms;
+  `smallUploads: false` keeps the files as they are written locally, for a
+  bucket which something else reads.
 
 The file backend does not implement fenced writes.
 

@@ -213,6 +213,7 @@ export class MemoryS3 {
     if (!obj) throw notFound(cmd.input.Key);
     this.checkReadPreconditions(k, obj, cmd.input);
     let body = obj.body;
+    let contentRange: string | undefined;
     if (cmd.input.Range) {
       const m = /^bytes=(\d+)-(\d*)$/.exec(cmd.input.Range);
       if (m) {
@@ -221,11 +222,13 @@ export class MemoryS3 {
         if (start >= obj.body.length) throw invalidRange(cmd.input.Range);
         const end = m[2] === '' ? obj.body.length - 1 : Math.min(Number(m[2]), obj.body.length - 1);
         body = obj.body.subarray(start, end + 1);
+        contentRange = `bytes ${start}-${end}/${obj.body.length}`;
       }
     }
     return {
       Body: Readable.from(body),
       ContentLength: body.length,
+      ContentRange: contentRange,
       LastModified: obj.lastModified,
       Metadata: obj.metadata,
       ETag: etagOf(obj),

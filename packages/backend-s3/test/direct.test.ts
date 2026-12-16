@@ -138,7 +138,8 @@ test('a fenced write sends its upload and its read of the generation without the
   const { client, sent } = sdkClient(t, endpoint, () => {
     throw new Error('not expected');
   });
-  const replica = new S3ReplicaClient({ bucket: 'bkt', prefix: 'my db', client, generation: 1n });
+  // The file as it is, with its metadata: the small form of an upload has its own tests
+  const replica = new S3ReplicaClient({ bucket: 'bkt', prefix: 'my db', client, generation: 1n, smallUploads: false });
 
   const body = makeBody(7n);
   const info = await replica.writeLtxFile({ level: 0, minTXID: 7n, maxTXID: 7n }, iter(body));
