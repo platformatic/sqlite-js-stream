@@ -8,6 +8,7 @@ import {
   fetchLtxHeader,
   fetchPageIndex,
   newReplicaClientFromURL,
+  readLtxBytes,
 } from '../../../src/index.ts';
 import { readAll } from '../../../src/util/stream.ts';
 import { makeSnapshot, writeFileSpec } from '../../helpers/make-ltx.ts';
@@ -86,6 +87,15 @@ test('openLtxFile honours offset/size range reads', async () => {
   const rc2 = await client.openLtxFile({ level: 0, minTXID: 1n, maxTXID: 3n, offset: buf.length - 10, size: 100 });
   const tail = await readAll(rc2);
   assert.ok(byteEq(tail, buf.subarray(buf.length - 10)));
+});
+
+test('readLtxBytes falls back to the file stream for an open range', async () => {
+  const client = new FileReplicaClient(makeTempDir('replica-'));
+  const file = { level: 0, minTXID: 1n, maxTXID: 3n };
+  const buf = writeFileSpec(makeSnapshot(3, 512));
+  await client.writeLtxFile(file, chunks(buf));
+  const bytes = await readLtxBytes(client, { ...file, offset: 100, size: 0 });
+  assert.ok(byteEq(bytes, buf.subarray(100)));
 });
 
 test('openLtxFile throws for a missing file', async () => {

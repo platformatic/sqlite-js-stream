@@ -220,6 +220,14 @@ const replica = new Replica('/data/app.db', client);
 The `file` scheme is built into the core. Additional schemes (S3, etc.) are
 registered by importing the matching addon (see below).
 
+### Reading LTX files
+
+Use `readLtxBytes(client, options)` when you need a range of an LTX file in
+memory, such as a page or a header. It returns a `Uint8Array`. The S3 client
+can return bytes it already has through the optional `readLtxFile` method.
+For other clients the helper collects the stream from `openLtxFile`. Use
+`openLtxFile` directly to stream a large file.
+
 ### Custom read connection
 
 During sync and snapshot, a replica pins the WAL with a short read-only

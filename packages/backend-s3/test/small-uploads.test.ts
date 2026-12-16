@@ -13,7 +13,10 @@ import { GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 
 import {
   fetchLtxHeader,
+  fetchPage,
+  fetchPageIndex,
   marshalHeader,
+  readLtxBytes,
   Replica,
   type FileInfo,
   type Header,
@@ -153,6 +156,26 @@ test('a compressed file is read whole or by ranges of the file, by its writer an
   assert.equal(commands.length, 1);
   assert.ok(commands[0] instanceof GetObjectCommand);
   assert.equal(commands[0].input.Range, `bytes=0-${MAX_SMALL_OBJECT_LIMIT}`);
+});
+
+test('direct byte reads return the requested range of compressed and plain files', async () => {
+  const { client, sent } = setup();
+  const writer = client(null);
+  await writer.registerGeneration(1n);
+  const bodies = [makeBody(1n, smallTail()), makeBody(2n, randomBytes(MAX_SMALL_OBJECT_LIMIT * 2))];
+  for (const [i, body] of bodies.entries()) {
+    const txid = BigInt(i + 1);
+    await write(writer, txid, body);
+    const file = { level: 0, minTXID: txid, maxTXID: txid };
+    sent();
+    for (const [offset, size] of [[0, 0], [120, 30], [150, 0], [body.length - 5, 10], [body.length + 1, 10]]) {
+      const bytes = await readLtxBytes(writer, { ...file, offset, size });
+      assert.deepEqual(Buffer.from(bytes), Buffer.from(body.subarray(offset, size ? offset + size : undefined)));
+      const commands = sent();
+      if (offset < body.length) assert.equal(commands.length, 1);
+      assert.ok(commands.every((command) => command instanceof GetObjectCommand));
+    }
+  }
 });
 
 test('a reader which lists the files reads the compressed ones', async () => {
@@ -354,6 +377,8 @@ test('a store which does not tell the size of an object has its files read all t
   for (const reader of [writer, client(null)]) {
     for (let i = 0; i < bodies.length; i++) {
       const txid = BigInt(i + 1);
+      const file = { level: 0, minTXID: txid, maxTXID: txid };
+      assert.deepEqual(Buffer.from(await reader.readLtxFile({ ...file, offset: 0, size: 0 })), bodies[i]);
       assert.deepEqual(await read(reader, txid), bodies[i]);
       assert.deepEqual(await read(reader, txid, 110, 40), bodies[i].subarray(110, 150));
       assert.deepEqual(await read(reader, txid, 150), bodies[i].subarray(150));
@@ -446,6 +471,18 @@ test('a database whose small writes were uploaded compressed is restored', async
     const stored = s3.objects.get(generationKey(txid, 1n))!;
     assert.ok(isCompressed(stored.body));
     assert.ok(stored.body.length <= SMALL_OBJECT_LIMIT, `${stored.body.length} bytes`);
+  }
+
+  const reader = client(null);
+  reader.openLtxFile = async () => assert.fail('buffered reads should bypass openLtxFile');
+  const [info] = await Array.fromAsync(reader.ltxFiles({ level: 0, seek: 2n, useMetadata: false }));
+  const header = await fetchLtxHeader(reader, info);
+  const index = await fetchPageIndex(reader, info);
+  assert.equal(index.size, 1);
+  for (const [pgno, entry] of index) {
+    const page = await fetchPage(reader, entry.level, entry.minTXID, entry.maxTXID, entry.offset, entry.size);
+    assert.equal(page.header.pgno, pgno);
+    assert.equal(page.data.length, header.pageSize);
   }
 
   const outDir = mkdtempSync(join(tmpdir(), 'sqlite-js-stream-small-'));

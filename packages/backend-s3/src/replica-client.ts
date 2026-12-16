@@ -348,8 +348,8 @@ function asBuffer(bytes: Uint8Array): Buffer {
  * bytes tell whether it is compressed. A file which is not is passed on as
  * it comes, without being held in memory.
  */
-async function expandUnsized(body: unknown): Promise<Readable> {
-  if (body instanceof Uint8Array) return Readable.from([asBuffer(expandFile(body))]);
+async function expandUnsized(body: unknown): Promise<Readable | Uint8Array> {
+  if (body instanceof Uint8Array) return expandFile(body);
 
   const chunks = (body as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
   const read: Uint8Array[] = [];
@@ -368,7 +368,7 @@ async function expandUnsized(body: unknown): Promise<Readable> {
   };
 
   const head = await readUpTo(ZLIB_HEADER_SIZE);
-  if (isCompressed(head)) return Readable.from([asBuffer(expandFile(await readUpTo(Infinity)))]);
+  if (isCompressed(head)) return expandFile(await readUpTo(Infinity));
 
   const rest = async function* (): AsyncGenerator<Uint8Array> {
     try {
@@ -382,14 +382,9 @@ async function expandUnsized(body: unknown): Promise<Readable> {
   return Readable.from(rest());
 }
 
-/**
- * The range `offset`, `size` of a file read whole, where a zero size reads to
- * its end. The bytes are there already: they are a stream because that is
- * what {@link ReplicaClient.openLtxFile} answers with, for a file of any size.
- */
-function filePart(file: Uint8Array, offset: number, size: number): Readable {
-  if (offset >= file.length) return Readable.from([]);
-  return Readable.from([asBuffer(file.subarray(offset, size > 0 ? offset + size : file.length))]);
+/** A zero size reads to the end of the expanded file. */
+function filePart(file: Uint8Array, offset: number, size: number): Uint8Array {
+  return file.subarray(offset, size > 0 ? offset + size : file.length);
 }
 
 /** The bytes the metadata of an object takes of {@link SmallUploadsOptions.limit}. */
@@ -1235,6 +1230,17 @@ export class S3ReplicaClient implements ReplicaClient {
   }
 
   async openLtxFile(opts: OpenLTXFileOptions): Promise<Readable> {
+    const file = await this.readFile(opts);
+    if (!(file instanceof Uint8Array)) return file;
+    return Readable.from(file.length === 0 ? [] : [asBuffer(file)]);
+  }
+
+  async readLtxFile(opts: OpenLTXFileOptions): Promise<Uint8Array> {
+    return readBody(await this.readFile(opts));
+  }
+
+  /** Keep buffered files as bytes and large S3 responses as streams until the caller chooses. */
+  private async readFile(opts: OpenLTXFileOptions): Promise<Readable | Uint8Array> {
     let key = this.fileKey(opts.level, opts.minTXID, opts.maxTXID);
     try {
       key = await this.resolveKey(opts.level, opts.minTXID, opts.maxTXID);
@@ -1249,7 +1255,7 @@ export class S3ReplicaClient implements ReplicaClient {
         if (opts.level !== 0) return res.Body as Readable;
         if (res.ContentLength === undefined) return await expandUnsized(res.Body);
         if (res.ContentLength > MAX_SMALL_OBJECT_LIMIT) return res.Body as Readable;
-        return Readable.from([asBuffer(expandFile(await readBody(res.Body)))]);
+        return expandFile(await readBody(res.Body));
       }
 
       // A file known to be a small object costs one request
@@ -1279,7 +1285,7 @@ export class S3ReplicaClient implements ReplicaClient {
   }
 
   /** Reads a range of a file, which is one of the file and not of the object when it is stored compressed. */
-  private async openRange(key: string, opts: OpenLTXFileOptions): Promise<Readable> {
+  private async openRange(key: string, opts: OpenLTXFileOptions): Promise<Readable | Uint8Array> {
     // A range may end past the end of the object, and an open range reads to
     // its end, so no HeadObject round-trip is needed: a range starting past the
     // end fails with 416, and reads nothing.
@@ -1293,7 +1299,7 @@ export class S3ReplicaClient implements ReplicaClient {
       if (!isInvalidRange(err)) throw err;
       // Past the end of the object, but not of the file if it is stored compressed
       const file = opts.level === 0 ? await this.readSmallFile(key) : null;
-      return file === null ? Readable.from([]) : filePart(file, opts.offset, opts.size);
+      return file === null ? new Uint8Array(0) : filePart(file, opts.offset, opts.size);
     }
 
     if (opts.level !== 0) return res.Body as Readable;
