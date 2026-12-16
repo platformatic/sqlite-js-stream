@@ -83,6 +83,7 @@ function defaultDispatcher(connections: number): Dispatcher {
   return agent;
 }
 
+/** The SHA-256 of an empty body: the payload hash SigV4 signs for a GET. */
 const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
 /** The credentials a request is signed with. */
