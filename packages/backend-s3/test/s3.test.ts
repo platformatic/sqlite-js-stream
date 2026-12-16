@@ -16,7 +16,7 @@ import {
   S3ReplicaClient,
   type S3ReplicaClientOptions,
 } from '../src/index.ts';
-import { GetObjectCommand } from '@aws-sdk/client-s3';
+import { GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 import { MemoryS3 } from './helpers/memory-s3.ts';
 import { createWALDB } from './helpers/db.ts';
 
@@ -206,7 +206,7 @@ test('openLtxFile returns empty stream when offset >= size', async () => {
   assert.equal(buf.length, 0);
 });
 
-test('openLtxFile reads a range with one request, without HeadObject', async () => {
+test('openLtxFile reads a range with one request, without HeadObject, once it knows the key of the file', async () => {
   const { client, s3 } = makeS3({ bucket: 'b' });
   const { body } = makeLtxBody(5);
   s3.objects.set('b/ltx/0/0000000000000001-0000000000000001.ltx', {
@@ -225,8 +225,10 @@ test('openLtxFile reads a range with one request, without HeadObject', async () 
   assert.deepEqual(await read(102, 0), [2, 3, 4]);
   assert.deepEqual(await read(103, 100), [3, 4]);
   assert.deepEqual(await read(105, 0), []);
-  assert.equal(sent.length, 3);
-  assert.ok(sent.every((command) => command instanceof GetObjectCommand));
+  // The first read of a level-0 file this client did not list looks for its key, once
+  assert.equal(sent.length, 4);
+  assert.ok(sent[0] instanceof ListObjectsV2Command);
+  assert.ok(sent.slice(1).every((command) => command instanceof GetObjectCommand));
 });
 
 test('openLtxFile throws for a missing object', async () => {

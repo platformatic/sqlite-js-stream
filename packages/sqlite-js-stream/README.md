@@ -418,6 +418,14 @@ directory:
   client takes a `dispatcher` of the caller in its place, and the `pause` in
   milliseconds after a request the SDK had to send again (30,000).
   `directRequests: false` leaves every request to the SDK.
+- With `generationInKey: true`, a fenced client names its level-0 files
+  `{minTXID}-{maxTXID}.g{generation}.ltx`. No two generations write the same
+  key, so these uploads carry no condition, and listings read the generation
+  from the name. Of the files of a TXID range, the one of the highest
+  generation which the fences leave visible is the file of the replica. The
+  other levels keep the names and the conditional writes above. Clients read
+  both names whatever the option; versions before 0.11.0 do not, so turn it on
+  only once none of them uses the bucket.
 
 The file backend does not implement fenced writes.
 
