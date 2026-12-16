@@ -8,6 +8,8 @@ import { GenerationObjectName, S3ReplicaClient } from '../src/index.ts';
 import { MemoryS3 } from './helpers/memory-s3.ts';
 import { createWALDB } from './helpers/db.ts';
 
+// These tests count the requests of files under their plain names (generationInKey: false), whose generation is
+// asked to the store.
 const levels: number[] = [];
 for (let level = 0; level <= SnapshotLevel; level++) levels.push(level);
 
@@ -64,11 +66,11 @@ function count(s3: MemoryS3, prefix: string): { fences: number; lists: number; h
 
 test('maxTXID reads the fences twice, not once per level', async () => {
   const s3 = new MemoryS3();
-  const old = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 1n });
+  const old = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 1n, generationInKey: false });
   await old.registerGeneration(1n);
   await write(old, 0, 1n);
   await write(old, 1, 1n);
-  const writer = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 2n });
+  const writer = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 2n, generationInKey: false });
   await writer.registerGeneration(2n); // fence at TXID 1
   await write(writer, 0, 2n);
   // Lands after the fence, from the superseded writer: not part of the replica.
@@ -78,7 +80,7 @@ test('maxTXID reads the fences twice, not once per level', async () => {
     lastModified: new Date(),
   });
 
-  const reader = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3 });
+  const reader = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generationInKey: false });
   const counts = count(s3, 'db');
   assert.equal(await reader.maxTXID(), 2n);
   // One read before the levels, one after them to check it did not change, and one listing for all the levels.
@@ -92,7 +94,7 @@ test('maxTXID reads the fences twice, not once per level', async () => {
 
 test('maxTXID does not keep the fences for the next call', async () => {
   const s3 = new MemoryS3();
-  const old = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 1n });
+  const old = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 1n, generationInKey: false });
   await old.registerGeneration(1n);
   await write(old, 0, 1n);
   s3.objects.set('b/db/ltx/0/0000000000000002-0000000000000002.ltx', {
@@ -101,7 +103,7 @@ test('maxTXID does not keep the fences for the next call', async () => {
     lastModified: new Date(),
   });
 
-  const reader = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3 });
+  const reader = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generationInKey: false });
   const counts = count(s3, 'db');
   assert.equal(await reader.maxTXID(), 2n);
   assert.equal(counts.fences, 2);
@@ -130,7 +132,7 @@ function supersedeDuringScan(s3: MemoryS3): void {
   s3.onSend = async (command) => {
     if (done || !(command instanceof ListObjectsV2Command) || command.input.Prefix !== 'db/ltx/') return;
     done = true;
-    const owner = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 2n });
+    const owner = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 2n, generationInKey: false });
     await owner.registerGeneration(2n);
     s3.objects.set('b/db/ltx/5/0000000000000002-0000000000000002.ltx', {
       body: Buffer.from(makeBody(2n)),
@@ -142,11 +144,11 @@ function supersedeDuringScan(s3: MemoryS3): void {
 
 test('maxTXID ignores a file which a fence recorded during the scan hides', async () => {
   const s3 = new MemoryS3();
-  const old = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 1n });
+  const old = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 1n, generationInKey: false });
   await old.registerGeneration(1n);
   await write(old, 0, 1n);
 
-  const reader = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3 });
+  const reader = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generationInKey: false });
   supersedeDuringScan(s3);
   assert.equal(await reader.maxTXID(), 1n);
   assert.deepEqual((await reader.getGenerationState())?.fences.at(-1), { generation: 2n, txid: 1n });
@@ -156,11 +158,11 @@ test('maxTXID ignores a file which a fence recorded during the scan hides', asyn
 test('Replica.calcPos ignores a file which a fence recorded during the scan hides', async (t) => {
   const source = createWALDB(['a']);
   const s3 = new MemoryS3();
-  const old = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 1n });
+  const old = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 1n, generationInKey: false });
   await old.registerGeneration(1n);
   await write(old, 0, 1n);
 
-  const replica = new Replica(source.path, new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3 }));
+  const replica = new Replica(source.path, new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generationInKey: false }));
   t.after(() => replica.close());
   t.after(() => source.close());
   supersedeDuringScan(s3);
@@ -169,12 +171,12 @@ test('Replica.calcPos ignores a file which a fence recorded during the scan hide
 
 test('maxTXID fails, to be retried, when the generation object keeps changing', async () => {
   const s3 = new MemoryS3();
-  const old = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 1n });
+  const old = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 1n, generationInKey: false });
   await old.registerGeneration(1n);
   await write(old, 0, 1n);
   await write(old, 4, 2n);
 
-  const reader = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3 });
+  const reader = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generationInKey: false });
   const counts = { fences: 0, lists: 0 };
   let generation = 1;
   s3.onSend = (command) => {
@@ -198,12 +200,12 @@ test('maxTXID fails, to be retried, when the generation object keeps changing', 
 
 test('registerGeneration reads the fences once to find the latest TXID', async () => {
   const s3 = new MemoryS3();
-  const first = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 1n });
+  const first = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 1n, generationInKey: false });
   await first.registerGeneration(1n);
   await write(first, 0, 1n);
   await write(first, 2, 2n);
 
-  const writer = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 2n });
+  const writer = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 2n, generationInKey: false });
   const counts = count(s3, 'db');
   await writer.registerGeneration(2n);
   // One read to raise the generation, one for the scan, one to record the fence.
@@ -214,7 +216,7 @@ test('registerGeneration reads the fences once to find the latest TXID', async (
 test('Replica.calcPos reads the fences twice, not once per level', async (t) => {
   const source = createWALDB(['a']);
   const s3 = new MemoryS3();
-  const client = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3 });
+  const client = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generationInKey: false });
   const replica = new Replica(source.path, client);
   t.after(() => replica.close());
   t.after(() => source.close());
@@ -229,7 +231,7 @@ test('Replica.calcPos reads the fences twice, not once per level', async (t) => 
 test('the bucket is checked once for several syncs', async (t) => {
   const source = createWALDB(['a']);
   const s3 = new MemoryS3();
-  const client = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3 });
+  const client = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generationInKey: false });
   const replica = new Replica(source.path, client);
   t.after(() => replica.close());
   t.after(() => source.close());

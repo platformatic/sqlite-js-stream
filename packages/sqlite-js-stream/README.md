@@ -237,6 +237,23 @@ const replica = new Replica('/data/app.db', client, undefined, {
 Pages are copied as-is, so the replica stays encrypted and a restored database
 opens with the same key.
 
+### Syncing without fsync
+
+A sync writes the new transactions to a local LTX file, fsyncs it, then
+uploads it, and returns once the replica has it. The fsync protects one case:
+a file which was written and not uploaded yet when the machine stops, which
+the next sync uploads. To skip it:
+
+```js
+const replica = new Replica('/data/app.db', client, undefined, { fsync: false });
+```
+
+Without it, such a file may be empty or cut short after a power loss or a
+kernel crash, and it must not be uploaded. Turn it off only where the database
+and its local files do not outlive the machine, or are thrown away and
+restored from the replica after it stopped. A crash of the process alone loses
+nothing either way.
+
 ### S3 upload strategy
 
 The `@platformatic/sqlite-js-stream-s3` addon provides an S3 replica client. Import it
@@ -262,9 +279,11 @@ const replica = new Replica('/data/app.db', client);
 await replica.run({ intervalMs: 1000 });
 ```
 
-Objects are stored as `{prefix}/ltx/{level}/{minTXID}-{maxTXID}.ltx` — the same
+Objects are stored as `{prefix}/ltx/{level}/{minTXID}-{maxTXID}.ltx`, the same
 layout as the file backend, so a replica can move between strategies. Creation
-timestamps are preserved as the `ltx-timestamp` object metadata.
+timestamps are preserved as the `ltx-timestamp` object metadata. A fenced
+writer names its level-0 files after its generation, see
+[Fenced writes](#fenced-writes).
 
 > **Testing without AWS:** `S3ReplicaClient` accepts an injected `client`
 > implementing `send(command)`. Pass an in-memory fake (see
@@ -359,7 +378,9 @@ directory:
   then reads the replica's latest TXID `T` and records the *fence* `(n, T)` in
   the same object. It does both, so there is no separate step after the restore.
 - Fenced uploads use `If-None-Match: *` and store their generation in the
-  `ltx-generation` metadata. After each upload, the client reads
+  `ltx-generation` metadata. The level-0 files are the exception: they are
+  named after their generation and need no condition, see below. After each
+  upload, the client reads
   `generation.json` and fails if a higher generation is registered. An upload
   that resolves was therefore made before any newer writer registered, and
   every newer writer's restore sees it.
@@ -392,6 +413,26 @@ directory:
   `ErrReplicaChanging` (`ERR_REPLICA_CHANGING`) rather than return files a new
   fence may hide: retry the call. `follow()` retries at its next poll.
 - `deleteAll()` keeps `generation.json`, so a superseded writer stays fenced.
+- An acknowledged write is two requests, the upload and the read of
+  `generation.json`. Both are signed and sent without the request stack of the
+  AWS SDK, whose client still gives the endpoint, the region and the
+  credentials, and sends again any request which was not answered as expected.
+  They are sent with undici, on an `Agent` of 50 connections to a store which
+  the clients of the process share. `directRequests` in the options of the
+  client takes a `dispatcher` of the caller in its place, and the `pause` in
+  milliseconds after a request the SDK had to send again (30,000).
+  `directRequests: false` leaves every request to the SDK.
+- A fenced client names its level-0 files
+  `{minTXID}-{maxTXID}.g{generation}.ltx`. No two generations write the same
+  key, so these uploads carry no condition, and listings read the generation
+  from the name. Of the files of a TXID range, the one of the highest
+  generation which the fences leave visible is the file of the replica. The
+  other levels keep the names and the conditional writes above. Clients read
+  both names; `generationInKey: false` keeps the plain names for level 0 too,
+  for a bucket which 0.10.0 or an earlier version still reads or writes.
+  The keys of the level-0 files a client listed or wrote are remembered in an
+  LRU cache which the replica clients of the process share:
+  `fileKeyCacheSize` is its size, 10,000 files by default.
 
 The file backend does not implement fenced writes.
 

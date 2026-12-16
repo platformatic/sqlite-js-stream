@@ -123,7 +123,7 @@ test('writeLtxFiles does not acknowledge the files of a replica superseded while
     if (
       !registered &&
       command instanceof PutObjectCommand &&
-      /^db\/.*0000000000000002-0000000000000002\.ltx$/.test(command.input.Key ?? '')
+      /^db\/.*0000000000000002-0000000000000002\.g0000000000000001\.ltx$/.test(command.input.Key ?? '')
     ) {
       registered = true;
       await owner.registerGeneration(2n);

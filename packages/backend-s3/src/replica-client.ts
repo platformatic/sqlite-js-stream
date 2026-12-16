@@ -69,6 +69,9 @@ import {
   type WriteLTXFileOptions,
 } from '@platformatic/sqlite-js-stream';
 
+import { LRUMapWithDelete } from 'mnemonist';
+
+import { DirectRequests, type DirectRequestsOptions } from './direct.ts';
 import { isConditionalConflict, isNotFound, isPreconditionFailed, readBody } from './util.ts';
 
 /** The strategy identifier reported by {@link S3ReplicaClient.type}. */
@@ -117,6 +120,49 @@ export interface S3ReplicaClientOptions {
   sessionToken?: string;
   /** Inject a preconfigured client. Mostly for tests. */
   client?: S3ClientLike;
+  /**
+   * Whether the two requests of an acknowledged write, the upload of a small
+   * LTX file and the read of the generation object, are sent without the
+   * request stack of the AWS SDK, which costs more CPU than the rest of a
+   * small write. The client, when it is an AWS SDK v3 one, still gives the
+   * endpoint, the region and the credentials, and gets every request which is
+   * not answered as expected: it retries and reports errors as before. The
+   * upload is signed with the SHA-256 of the file, which the store checks, in
+   * place of the SDK's CRC32 checksum. Defaults to true.
+   *
+   * An object in place of `true` says how they are sent: the undici
+   * `dispatcher`, in place of the shared one of 50 connections to a store,
+   * and the `pause` in milliseconds after a request the SDK had to send
+   * again (30,000).
+   */
+  directRequests?: boolean | DirectRequestsOptions;
+  /**
+   * Whether a fenced client names the level-0 files it writes after its
+   * generation: `{minTXID}-{maxTXID}.g{generation}.ltx`. Two writers of
+   * different generations then never write the same key, so the upload needs
+   * no `If-None-Match`, a condition S3 takes longer to answer than a plain
+   * write, and a listing knows the generation of such a file from its name,
+   * without a HeadObject. The files of the other levels keep their names and
+   * their conditional writes. Defaults to true.
+   *
+   * Every client reads both names, whatever the option. A version before
+   * this one does not: it skips these files and takes the replica for a
+   * shorter one. `false` keeps the plain names, for a bucket such a version
+   * still reads or writes.
+   */
+  generationInKey?: boolean;
+  /**
+   * The most level-0 files whose key is remembered, the least recently used
+   * one being forgotten first. Reading a file a client listed or wrote then
+   * needs no request to find its key, where a file which is not remembered
+   * costs a listing of its TXID range.
+   *
+   * The cache belongs to the process, not to the replica client: the replica
+   * clients of the same size share its room, each with its own entries, so
+   * that a process with thousands of replicas keeps one bounded cache and not
+   * one for each. Defaults to 10,000, about 1 MB when full.
+   */
+  fileKeyCacheSize?: number;
   /**
    * Fenced-write generation, or `null` (the default) to disable fencing. Set
    * by {@link S3ReplicaClient.registerGeneration}; when set, uploads and
@@ -291,8 +337,45 @@ function sameGenerationObject(
   return true;
 }
 
-/** A file of a listing, with what tells its generation: its key and its ETag. */
+/** The name of a level-0 file written under a generation, see {@link S3ReplicaClientOptions.generationInKey}. */
+const GENERATION_NAME_RE = /^([0-9a-f]{16}-[0-9a-f]{16})\.g([0-9a-f]{16})\.ltx$/;
+
+/** The most level-0 files whose key is remembered, see {@link S3ReplicaClientOptions.fileKeyCacheSize}. */
+const DEFAULT_FILE_KEY_CACHE_SIZE = 10_000;
+
+/** The generation in the name of a level-0 file, `null` for a name without one, by replica client and file name. */
+type FileKeyCache = LRUMapWithDelete<string, bigint | null>;
+
+/**
+ * The caches, by their size: the replica clients of a process which ask for
+ * the same size share one. A cache is made when a replica client first
+ * remembers a file, as it is allocated whole.
+ */
+const fileKeyCaches = new Map<number, FileKeyCache>();
+
+/** Tells the entries of a replica client from those of the others in a shared cache. */
+let nextCacheId = 0;
+
+/** Returns `{minTXID}-{maxTXID}.g{generation}.ltx`. */
+function formatGenerationName(minTXID: bigint, maxTXID: bigint, generation: bigint): string {
+  return `${formatFilename(minTXID, maxTXID).slice(0, -4)}.g${generation.toString(16).padStart(16, '0')}.ltx`;
+}
+
+/**
+ * Parses the name of an LTX object of `level`: `generation` is the one in the
+ * name of a level-0 file written under it, `null` for a file whose generation
+ * is in its metadata. Throws for a name which is not one of an LTX file.
+ */
+function parseObjectName(level: number, name: string): { minTXID: bigint; maxTXID: bigint; generation: bigint | null } {
+  const m = level === 0 ? GENERATION_NAME_RE.exec(name) : null;
+  if (m === null) return { ...parseFilename(name), generation: null };
+  return { ...parseFilename(`${m[1]}.ltx`), generation: BigInt(`0x${m[2]}`) };
+}
+
+/** A file of a listing, with what tells its generation: its name, or its key and its ETag. */
 interface ListedFile {
+  /** The generation in the name of the file, `null` when it is in its metadata. */
+  generation: bigint | null;
   info: FileInfo;
   key: string;
   etag: string | undefined;
@@ -350,12 +433,36 @@ export class S3ReplicaClient implements ReplicaClient {
   readonly bucket: string;
   readonly prefix: string;
   private client: S3ClientLike;
+  /** The requests of a write which do not go through the SDK, if any. */
+  private direct: DirectRequests | null;
   private logger: Logger = noopLogger;
   private generation: bigint | null;
   /** The higher generation that superseded this client, once observed. */
   private supersededBy: bigint | null = null;
   /** Generation of listed objects, keyed by `key` + ETag (objects are immutable). */
   private readonly objectGenerations = new Map<string, bigint>();
+  /** Whether the level-0 files of a fenced write are named after its generation. */
+  private generationInKey: boolean;
+  /**
+   * Where the level-0 files this client listed or wrote are: the generation
+   * in the name of each, `null` for a name without one. A range has one
+   * visible file, but a superseded writer may have left another one under
+   * its own generation, and the range alone does not tell which is which.
+   */
+  private get fileGenerations(): FileKeyCache | undefined {
+    return fileKeyCaches.get(this.fileKeyCacheSize);
+  }
+  /**
+   * The entry of a level-0 file in {@link fileGenerations}. The cache is
+   * shared, its entries are not: what a replica client remembers is what it
+   * listed or wrote itself, and a writer which was superseded remembers files
+   * which are not part of the replica.
+   */
+  private cacheKey(minTXID: bigint, maxTXID: bigint): string {
+    return `${this.cacheId}/${formatFilename(minTXID, maxTXID)}`;
+  }
+  private readonly cacheId = nextCacheId++;
+  private readonly fileKeyCacheSize: number;
   /** Whether the bucket check of {@link init} succeeded. */
   private bucketChecked = false;
   /** The bucket check in flight, shared by the calls which overlap it. */
@@ -369,6 +476,16 @@ export class S3ReplicaClient implements ReplicaClient {
     this.prefix = normalizePrefix(opts.prefix ?? '');
     this.generation = opts.generation ?? null;
     this.client = createClient(opts);
+    this.direct =
+      opts.directRequests === false
+        ? null
+        : DirectRequests.for(this.client, opts.directRequests === true ? {} : opts.directRequests);
+    this.generationInKey = opts.generationInKey ?? true;
+    const fileKeyCacheSize = opts.fileKeyCacheSize ?? DEFAULT_FILE_KEY_CACHE_SIZE;
+    if (!Number.isSafeInteger(fileKeyCacheSize) || fileKeyCacheSize < 1) {
+      throw new RangeError(`fileKeyCacheSize must be a positive integer, got ${fileKeyCacheSize}`);
+    }
+    this.fileKeyCacheSize = fileKeyCacheSize;
   }
 
   type(): string {
@@ -416,6 +533,78 @@ export class S3ReplicaClient implements ReplicaClient {
     return `${this.levelPrefix(level)}${formatFilename(minTXID, maxTXID)}`;
   }
 
+  /** Returns the key of a level-0 file written under `generation`. */
+  private generationFileKey(minTXID: bigint, maxTXID: bigint, generation: bigint): string {
+    return `${this.levelPrefix(0)}${formatGenerationName(minTXID, maxTXID, generation)}`;
+  }
+
+  /** Remembers where a level-0 file which is part of the replica is. */
+  private rememberFile(minTXID: bigint, maxTXID: bigint, generation: bigint | null): void {
+    let cache = this.fileGenerations;
+    if (cache === undefined) {
+      cache = new LRUMapWithDelete(this.fileKeyCacheSize);
+      fileKeyCaches.set(this.fileKeyCacheSize, cache);
+    }
+    cache.set(this.cacheKey(minTXID, maxTXID), generation);
+  }
+
+  /**
+   * Returns the key of the file of a level and TXID range which is part of
+   * the replica. Only a level-0 file needs a look: the one this client listed
+   * or wrote is remembered, and for another one the keys of the range are
+   * listed, which costs a request. When a superseded writer left a file of
+   * the same range, the fences tell which one is hidden.
+   */
+  private async resolveKey(level: number, minTXID: bigint, maxTXID: bigint): Promise<string> {
+    const plain = this.fileKey(level, minTXID, maxTXID);
+    if (level !== 0) return plain;
+    const name = formatFilename(minTXID, maxTXID);
+    const known = this.fileGenerations?.get(this.cacheKey(minTXID, maxTXID));
+    if (known !== undefined) return known === null ? plain : this.generationFileKey(minTXID, maxTXID, known);
+
+    const prefix = this.levelPrefix(0);
+    const res = await this.client.send(
+      new ListObjectsV2Command({ Bucket: this.bucket, Prefix: `${prefix}${name.slice(0, -3)}` }),
+    );
+    const candidates: ListedFile[] = [];
+    for (const obj of (res.Contents ?? []) as Array<{ Key?: string; ETag?: string; Size?: number; LastModified?: Date }>) {
+      if (!obj.Key) continue;
+      let generation: bigint | null;
+      try {
+        ({ generation } = parseObjectName(0, obj.Key.slice(prefix.length)));
+      } catch (err) {
+        this.logger.debug('skipping a key which is not an ltx file', { key: obj.Key, err });
+        continue;
+      }
+      candidates.push({
+        key: obj.Key,
+        etag: obj.ETag,
+        generation,
+        info: { level, minTXID, maxTXID, size: obj.Size ?? 0, createdAt: (obj.LastModified ?? new Date(0)).getTime() },
+      });
+    }
+    // No file: the caller is told so by the store, under the plain name.
+    if (candidates.length === 0) return plain;
+    let chosen = candidates[0];
+    if (candidates.length > 1) {
+      const fences = (await this.readGenerationObject())?.state.fences ?? [];
+      const lowestFence = lowestFenceTXID(fences);
+      let best: bigint | null = null;
+      for (const candidate of candidates) {
+        // Read from the store, never from the cache: see `isVisible`.
+        const generation = candidate.generation ?? (await this.objectGeneration(candidate.key, candidate.etag));
+        if (generation === null) continue; // deleted meanwhile
+        if (lowestFence !== null && maxTXID > lowestFence && !isFenced(fences, generation, maxTXID)) continue;
+        if (best === null || generation > best) {
+          best = generation;
+          chosen = candidate;
+        }
+      }
+    }
+    this.rememberFile(minTXID, maxTXID, chosen.generation);
+    return chosen.key;
+  }
+
   /** Returns the key of the generation object. */
   private generationKey(): string {
     return `${this.prefix ? `${this.prefix}/` : ''}${GenerationObjectName}`;
@@ -434,7 +623,9 @@ export class S3ReplicaClient implements ReplicaClient {
   private async readGenerationObject(): Promise<{ state: GenerationState; etag: string } | null> {
     let res;
     try {
-      res = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: this.generationKey() }));
+      res =
+        (await this.direct?.get(this.bucket, this.generationKey(), this.logger)) ??
+        (await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: this.generationKey() })));
     } catch (err) {
       if (isNotFound(err)) return null;
       throw err;
@@ -679,7 +870,10 @@ export class S3ReplicaClient implements ReplicaClient {
         }
         const visible = await mapLimit(wanted, HEAD_CONCURRENCY, (file) => this.isVisible(file, fences, lowestFence, false));
         for (let i = 0; i < wanted.length; i++) {
-          if (visible[i]) files.push(wanted[i].info);
+          if (!visible[i]) continue;
+          const { level, minTXID, maxTXID } = wanted[i].info;
+          if (level === 0) this.rememberFile(minTXID, maxTXID, wanted[i].generation);
+          files.push(wanted[i].info);
         }
       }
       const after = await this.readGenerationObject();
@@ -754,6 +948,8 @@ export class S3ReplicaClient implements ReplicaClient {
     fresh: boolean,
   ): Promise<boolean> {
     if (lowestFence === null || file.info.maxTXID <= lowestFence) return true;
+    // A name with a generation never changes hands: nothing to ask the store.
+    if (file.generation !== null) return isFenced(fences, file.generation, file.info.maxTXID);
     if (!fresh) {
       const cached = this.cachedGeneration(file.key, file.etag);
       if (cached !== undefined && isFenced(fences, cached, file.info.maxTXID)) return true;
@@ -791,8 +987,9 @@ export class S3ReplicaClient implements ReplicaClient {
         if (!Number.isInteger(level) || level < 0 || level > SnapshotLevel || String(level) !== rest.slice(0, slash)) continue;
         let minTXID: bigint;
         let maxTXID: bigint;
+        let generation: bigint | null;
         try {
-          ({ minTXID, maxTXID } = parseFilename(rest.slice(slash + 1)));
+          ({ minTXID, maxTXID, generation } = parseObjectName(level, rest.slice(slash + 1)));
         } catch (err) {
           this.logger.debug('skipping a key which is not an ltx file', { key: obj.Key, err });
           continue;
@@ -800,6 +997,7 @@ export class S3ReplicaClient implements ReplicaClient {
         page.push({
           key: obj.Key,
           etag: obj.ETag,
+          generation,
           info: {
             level,
             minTXID,
@@ -831,14 +1029,15 @@ export class S3ReplicaClient implements ReplicaClient {
           ContinuationToken: token,
         }),
       );
-      const page: Array<{ info: FileInfo; key: string; etag: string | undefined }> = [];
+      const page: ListedFile[] = [];
       for (const obj of res.Contents ?? []) {
         if (!obj.Key) continue;
         const name = obj.Key.slice(prefix.length);
         let minTXID: bigint;
         let maxTXID: bigint;
+        let generation: bigint | null;
         try {
-          ({ minTXID, maxTXID } = parseFilename(name));
+          ({ minTXID, maxTXID, generation } = parseObjectName(opts.level, name));
         } catch {
           continue; // skip non-conforming keys
         }
@@ -846,6 +1045,7 @@ export class S3ReplicaClient implements ReplicaClient {
         page.push({
           key: obj.Key,
           etag: obj.ETag,
+          generation,
           info: {
             level: opts.level,
             minTXID,
@@ -862,14 +1062,21 @@ export class S3ReplicaClient implements ReplicaClient {
         visible = await mapLimit(page, HEAD_CONCURRENCY, (p) => this.isVisible(p, fences, fence, false));
       }
       for (let i = 0; i < page.length; i++) {
-        if (visible[i]) yield page[i].info;
+        if (!visible[i]) continue;
+        if (opts.level === 0) this.rememberFile(page[i].info.minTXID, page[i].info.maxTXID, page[i].generation);
+        yield page[i].info;
       }
       token = res.IsTruncated ? (res.NextContinuationToken ?? undefined) : undefined;
     } while (token);
   }
 
   async openLtxFile(opts: OpenLTXFileOptions): Promise<Readable> {
-    const key = this.fileKey(opts.level, opts.minTXID, opts.maxTXID);
+    let key = this.fileKey(opts.level, opts.minTXID, opts.maxTXID);
+    try {
+      key = await this.resolveKey(opts.level, opts.minTXID, opts.maxTXID);
+    } catch (err) {
+      throw new LTXError('open', key, opts.level, opts.minTXID, opts.maxTXID, err);
+    }
 
     // A zero offset/size is a full read; no HeadObject round-trip needed.
     if (opts.offset === 0 && opts.size === 0) {
@@ -1029,8 +1236,12 @@ export class S3ReplicaClient implements ReplicaClient {
     body: AsyncIterable<Uint8Array | string> | Iterable<Uint8Array | string>,
     acknowledge: boolean,
   ): Promise<FileInfo> {
-    const key = this.fileKey(opts.level, opts.minTXID, opts.maxTXID);
     const generation = this.generation;
+    // A level-0 file named after its generation is the only one of its key: no other generation writes it.
+    const inKey = generation !== null && this.generationInKey && opts.level === 0;
+    const key = inKey
+      ? this.generationFileKey(opts.minTXID, opts.maxTXID, generation)
+      : this.fileKey(opts.level, opts.minTXID, opts.maxTXID);
     if (generation !== null && this.supersededBy !== null) {
       throw new ErrGenerationSuperseded(this.supersededBy);
     }
@@ -1125,8 +1336,16 @@ export class S3ReplicaClient implements ReplicaClient {
 
       // Creates the object: a single PutObject for small objects, otherwise
       // completes the multipart upload.
-      const commit = (condition: WriteCondition): Promise<{ ETag?: string }> => {
+      const commit = async (condition: WriteCondition): Promise<{ ETag?: string }> => {
         if (buf !== null) {
+          if (this.direct !== null) {
+            const headers: Record<string, string> = { 'content-type': 'application/octet-stream' };
+            for (const [name, value] of Object.entries(metadataFor(timestamp))) headers[`x-amz-meta-${name}`] = value;
+            if ('IfNoneMatch' in condition) headers['if-none-match'] = condition.IfNoneMatch;
+            if ('IfMatch' in condition) headers['if-match'] = condition.IfMatch;
+            const sent = await this.direct.put(this.bucket, key, buf, headers, this.logger);
+            if (sent !== null) return sent;
+          }
           return this.client.send(
             new PutObjectCommand({
               Bucket: this.bucket,
@@ -1160,6 +1379,15 @@ export class S3ReplicaClient implements ReplicaClient {
       if (generation === null) {
         await commit({});
         completed = true;
+        return info;
+      }
+
+      if (inKey) {
+        // Written again by this generation, the file holds the same transactions: it replaces itself.
+        await commit({});
+        completed = true;
+        this.rememberFile(opts.minTXID, opts.maxTXID, generation);
+        if (acknowledge) await this.assertGenerationOf(generation);
         return info;
       }
 
@@ -1259,9 +1487,11 @@ export class S3ReplicaClient implements ReplicaClient {
    * (a deletion sent just before a new generation registers still applies).
    */
   async deleteLtxFiles(infos: FileInfo[]): Promise<void> {
-    const objects = infos.map((info) => ({
-      Key: this.fileKey(info.level, info.minTXID, info.maxTXID),
-    }));
+    const objects: Array<{ Key: string }> = [];
+    for (const info of infos) {
+      objects.push({ Key: await this.resolveKey(info.level, info.minTXID, info.maxTXID) });
+      if (info.level === 0) this.fileGenerations?.delete(this.cacheKey(info.minTXID, info.maxTXID));
+    }
     for (let i = 0; i < objects.length; i += 1000) {
       await this.assertGeneration();
       await this.client.send(

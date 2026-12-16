@@ -74,9 +74,10 @@ function key(txid: bigint): string {
   return `b/db/ltx/0/${t}-${t}.ltx`;
 }
 
+// The tests below are those of the conditional writes: files under their plain names
 function setup(): { s3: MemoryS3; client: (generation: bigint | null) => S3ReplicaClient } {
   const s3 = new MemoryS3();
-  return { s3, client: (generation) => new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation }) };
+  return { s3, client: (generation) => new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation, generationInKey: false }) };
 }
 
 function isLtxPut(command: unknown): boolean {
