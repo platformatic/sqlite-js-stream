@@ -6,26 +6,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-### Added
-
-- `Replica` takes an `fsync` option. With `fsync: false` a sync does not fsync the level-0 file it
-  writes locally before uploading it. The file then survives a crash of the process, not one of the
-  machine: turn it off only where the local files are thrown away, and the database restored from
-  the replica, after the machine stopped. Defaults to true.
-- `S3ReplicaClient` takes a `directRequests` option, see below. Defaults to true.
-
 ### Changed
 
-- `S3ReplicaClient` sends the two requests of an acknowledged write, the upload of an LTX file under
-  5 MiB and the read of `generation.json`, without the request stack of the AWS SDK: one SigV4
-  signature over the SHA-256 of the body, on a kept-alive connection. The SDK client still gives the
-  endpoint, the region and the credentials, and gets every request which is not answered with a
-  success or with the 404, 409 or 412 the client acts upon, so retries and errors are as before. A
-  write of one small transaction went from 1.78 ms to 0.59 ms of CPU in the client. The upload no
-  longer carries the CRC32 checksum of the SDK: the store checks the signed SHA-256 instead.
-  `directRequests: false` sends every request through the SDK.
-- `sync()` uploads the level-0 file it just wrote from memory when the file is under 256 KiB,
-  instead of reading it back from the disk. A file left by an earlier sync is read as before.
 - `S3ReplicaClient.openLtxFile()` reads a range with a single `GetObject`, without
   the `HeadObject` it sent first, which halves the requests of a paged restore.
 - `PgReplicaClient.openLtxFile()` reads a range in one query instead of two (the

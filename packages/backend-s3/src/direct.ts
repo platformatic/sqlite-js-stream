@@ -7,8 +7,8 @@
  * The SDK client still decides everything about the destination: its endpoint
  * rules give the address of the bucket and the region to sign for, and its
  * credential provider gives the credentials, which it refreshes. A request is
- * then one SigV4 signature over a signed payload hash, sent on a kept-alive
- * connection.
+ * then one SigV4 signature over a signed payload hash, sent with undici on a
+ * kept-alive connection.
  *
  * Only the answers which need no interpretation are handled here: a success,
  * and the statuses the replica client acts upon (404, 409, 412). For anything
@@ -20,17 +20,22 @@
  */
 
 import { createHash, createHmac } from 'node:crypto';
-import { Agent as HttpAgent, request as httpRequest, type IncomingHttpHeaders } from 'node:http';
-import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 
 import { PutObjectCommand } from '@aws-sdk/client-s3';
 import type { Logger } from '@platformatic/sqlite-js-stream';
+import { Agent } from 'undici';
 
 /** How long direct requests are not attempted after one the SDK had to send again. */
 const PAUSE_MS = 30_000;
 
-/** As the SDK's default for its connections. */
-const MAX_SOCKETS = 50;
+/** The connections to a store, as the SDK's default for its own. */
+const MAX_CONNECTIONS = 50;
+
+/**
+ * The errors of a request whose connection was lost: the store closes the
+ * ones it kept idle for too long, and the request sent on one of them fails.
+ */
+const CONNECTION_LOST = new Set(['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE']);
 
 const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
@@ -54,9 +59,8 @@ interface SdkConfig {
 
 /** Where the objects of a bucket are, and the region requests to it are signed for. */
 interface Target {
-  secure: boolean;
-  hostname: string;
-  port: number;
+  /** The scheme, the host name and the port requests are sent to. */
+  origin: string;
   /** The `Host` header. */
   host: string;
   /** The path of the bucket, without a trailing slash: empty when the bucket is in the host name. */
@@ -66,8 +70,8 @@ interface Target {
 
 interface Response {
   status: number;
-  headers: IncomingHttpHeaders;
-  body: Buffer;
+  etag: string | undefined;
+  body: Uint8Array;
 }
 
 /**
@@ -172,8 +176,7 @@ const instances = new WeakMap<object, DirectRequests>();
 export class DirectRequests {
   private readonly config: SdkConfig;
   private readonly targets = new Map<string, Promise<Target | null>>();
-  private httpAgent: HttpAgent | null = null;
-  private httpsAgent: HttpsAgent | null = null;
+  private agent: Agent | null = null;
   private pausedUntil = 0;
 
   private constructor(config: SdkConfig) {
@@ -211,7 +214,7 @@ export class DirectRequests {
   ): Promise<{ ETag?: string } | null> {
     const res = await this.attempt('PUT', bucket, key, body, headers, logger);
     if (res === null) return null;
-    if (res.status === 200) return { ETag: res.headers.etag };
+    if (res.status === 200) return { ETag: res.etag };
     if (res.status === 412) throw new DirectRequestError('PreconditionFailed', 412, 'PUT', key);
     if (res.status === 409) throw new DirectRequestError('ConditionalRequestConflict', 409, 'PUT', key);
     return this.pause('PUT', key, `status ${res.status}`, logger);
@@ -225,17 +228,19 @@ export class DirectRequests {
   async get(bucket: string, key: string, logger: Logger): Promise<{ Body: Uint8Array; ETag?: string } | null> {
     const res = await this.attempt('GET', bucket, key, null, {}, logger);
     if (res === null) return null;
-    if (res.status === 200) return { Body: res.body, ETag: res.headers.etag };
+    if (res.status === 200) return { Body: res.body, ETag: res.etag };
     if (res.status === 404) throw new DirectRequestError('NoSuchKey', 404, 'GET', key);
     return this.pause('GET', key, `status ${res.status}`, logger);
   }
 
-  /** Closes the idle connections. Requests may still be sent afterwards. */
-  destroy(): void {
-    this.httpAgent?.destroy();
-    this.httpsAgent?.destroy();
-    this.httpAgent = null;
-    this.httpsAgent = null;
+  /**
+   * Closes the connections, once the requests in flight are answered.
+   * Requests may still be sent afterwards, on new connections.
+   */
+  async destroy(): Promise<void> {
+    const agent = this.agent;
+    this.agent = null;
+    await agent?.close();
   }
 
   private pause(method: string, key: string, reason: unknown, logger: Logger): null {
@@ -276,8 +281,9 @@ export class DirectRequests {
         return await this.send(target, method, path, headers, body);
       } catch (err) {
         // A connection the store closed while it was idle fails the request sent on it: once more, on another one.
-        if (!(err as { reusedSocket?: boolean }).reusedSocket) throw err;
-        logger.debug('s3 direct request failed on a kept-alive connection, sending it again', { method, key, err });
+        // Both requests can be sent twice: a GET, and a PUT of a whole object.
+        if (!CONNECTION_LOST.has((err as { code?: string }).code ?? '')) throw err;
+        logger.debug('s3 direct request failed on a lost connection, sending it again', { method, key, err });
         return await this.send(target, method, path, headers, body);
       }
     } catch (err) {
@@ -332,49 +338,28 @@ export class DirectRequests {
     const url = endpoint.url;
     if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
     if (url.search !== '' || url.username !== '') return null;
-    const secure = url.protocol === 'https:';
     return {
-      secure,
-      hostname: url.hostname.replace(/^\[|\]$/g, ''),
-      port: url.port === '' ? (secure ? 443 : 80) : Number(url.port),
+      origin: url.origin,
       host: url.host,
       basePath: url.pathname.replace(/\/+$/, ''),
       region: scheme.signingRegion,
     };
   }
 
-  private send(
+  private async send(
     target: Target,
-    method: string,
+    method: 'GET' | 'PUT',
     path: string,
     headers: Record<string, string>,
     body: Uint8Array | null,
   ): Promise<Response> {
-    return new Promise((resolve, reject) => {
-      const options = { hostname: target.hostname, port: target.port, method, path, headers };
-      let req;
-      if (target.secure) {
-        this.httpsAgent ??= new HttpsAgent({ keepAlive: true, maxSockets: MAX_SOCKETS });
-        req = httpsRequest({ ...options, agent: this.httpsAgent });
-      } else {
-        this.httpAgent ??= new HttpAgent({ keepAlive: true, maxSockets: MAX_SOCKETS });
-        req = httpRequest({ ...options, agent: this.httpAgent });
-      }
-      const sent = req;
-      let answered = false;
-      sent.on('response', (res) => {
-        answered = true;
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
-        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
-        res.on('error', reject);
-      });
-      sent.on('error', (err) => {
-        // Only a request which got no answer on a connection used before is worth sending again.
-        if (!answered && sent.reusedSocket) (err as { reusedSocket?: boolean }).reusedSocket = true;
-        reject(err);
-      });
-      sent.end(body ?? undefined);
-    });
+    this.agent ??= new Agent({ connections: MAX_CONNECTIONS });
+    const res = await this.agent.request({ origin: target.origin, method, path, headers, body });
+    const etag = res.headers.etag;
+    return {
+      status: res.statusCode,
+      etag: Array.isArray(etag) ? etag[0] : etag,
+      body: new Uint8Array(await res.body.arrayBuffer()),
+    };
   }
 }

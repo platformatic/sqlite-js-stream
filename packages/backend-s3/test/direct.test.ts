@@ -76,8 +76,8 @@ function sdkClient(t: TestContext, endpoint: string, send: (command: unknown) =>
     sent.push(command);
     return send(command);
   }) as S3Client['send'];
-  t.after(() => {
-    DirectRequests.for(client)?.destroy();
+  t.after(async () => {
+    await DirectRequests.for(client)?.destroy();
     client.destroy();
   });
   return { client, sent };
