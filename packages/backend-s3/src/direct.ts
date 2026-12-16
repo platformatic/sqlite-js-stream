@@ -29,16 +29,10 @@ import { Agent, type Dispatcher } from 'undici';
 export interface DirectRequestsOptions {
   /**
    * The undici dispatcher the requests are sent with, which the caller closes.
-   * By default they are sent with an `Agent` of `connections` connections to
-   * a store, which the clients of the process with the same `connections`
-   * share.
+   * By default they are sent with an `Agent` of 50 connections to a store, as
+   * the AWS SDK has for its own, which the clients of the process share.
    */
   dispatcher?: Dispatcher;
-  /**
-   * The most connections to a store of the default dispatcher. Defaults to
-   * 50, as the AWS SDK does for its own. Not used with a `dispatcher`.
-   */
-  connections?: number;
   /**
    * How long, in milliseconds, requests are left to the SDK after one it had
    * to send again, so that a store which keeps refusing direct requests is
@@ -68,19 +62,18 @@ const DEFAULT_CONNECTIONS = 50;
 const CONNECTION_LOST = new Set(['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE']);
 
 /**
- * The default dispatchers, by their number of connections: the clients of a
- * process share their connections to a store, and not each a pool of its own.
- * An idle connection does not keep the process running.
+ * The default dispatcher, created on first use and shared by all the replica
+ * clients of the process. Without it, every replica client would open its own
+ * connections to the store.
+ *
+ * It is never closed: undici unrefs idle sockets, so they do not keep the
+ * process alive.
  */
-const agents = new Map<number, Agent>();
+let defaultAgent: Agent | null = null;
 
-function defaultDispatcher(connections: number): Dispatcher {
-  let agent = agents.get(connections);
-  if (agent === undefined) {
-    agent = new Agent({ connections });
-    agents.set(connections, agent);
-  }
-  return agent;
+function defaultDispatcher(): Dispatcher {
+  defaultAgent ??= new Agent({ connections: DEFAULT_CONNECTIONS });
+  return defaultAgent;
 }
 
 /** The SHA-256 of an empty body: the payload hash SigV4 signs for a GET. */
@@ -121,10 +114,6 @@ interface Response {
   body: Uint8Array;
 }
 
-function positiveInteger(name: string, value: number): number {
-  if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`${name} must be a positive integer, got ${value}`);
-  return value;
-}
 
 /**
  * An answer of the store the replica client acts upon, shaped as the error
@@ -232,9 +221,10 @@ export class DirectRequests {
 
   private constructor(config: SdkConfig, options: DirectRequestsOptions) {
     this.config = config;
-    this.pauseMs = positiveInteger('pause', options.pause ?? DEFAULT_PAUSE_MS);
-    this.dispatcher =
-      options.dispatcher ?? defaultDispatcher(positiveInteger('connections', options.connections ?? DEFAULT_CONNECTIONS));
+    const pause = options.pause ?? DEFAULT_PAUSE_MS;
+    if (!Number.isSafeInteger(pause) || pause < 1) throw new RangeError(`pause must be a positive integer, got ${pause}`);
+    this.pauseMs = pause;
+    this.dispatcher = options.dispatcher ?? defaultDispatcher();
   }
 
   /**

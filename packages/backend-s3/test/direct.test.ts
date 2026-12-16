@@ -347,7 +347,7 @@ test('direct requests are tried again once the pause of the options is over', as
 test('the options of the direct requests are checked', (t) => {
   const client = new S3Client({ endpoint: 'http://127.0.0.1:1', forcePathStyle: true, region: 'eu-west-1', credentials });
   t.after(() => client.destroy());
-  for (const directRequests of [{ connections: 0 }, { connections: 1.5 }, { pause: 0 }, { pause: Number.NaN }]) {
+  for (const directRequests of [{ pause: 0 }, { pause: 1.5 }, { pause: Number.NaN }]) {
     assert.throws(() => new S3ReplicaClient({ bucket: 'bkt', client, directRequests }), RangeError);
   }
 });

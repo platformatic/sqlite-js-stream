@@ -129,9 +129,9 @@ export interface S3ReplicaClientOptions {
    * place of the SDK's CRC32 checksum. Defaults to true.
    *
    * An object in place of `true` says how they are sent: the undici
-   * `dispatcher`, or the `connections` of the default one (50), and the
-   * `pause` in milliseconds after a request the SDK had to send again
-   * (30,000).
+   * `dispatcher`, in place of the shared one of 50 connections to a store,
+   * and the `pause` in milliseconds after a request the SDK had to send
+   * again (30,000).
    */
   directRequests?: boolean | DirectRequestsOptions;
   /**
