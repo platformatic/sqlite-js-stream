@@ -396,8 +396,11 @@ directory:
   `generation.json`. Both are signed and sent without the request stack of the
   AWS SDK, whose client still gives the endpoint, the region and the
   credentials, and sends again any request which was not answered as expected.
-  `directRequests: false` in the options of the client leaves every request to
-  the SDK.
+  They are sent with undici, on an `Agent` the clients of the process share.
+  `directRequests` in the options of the client takes its `connections` to a
+  store (50), a `dispatcher` of the caller in its place, and the `pause` in
+  milliseconds after a request the SDK had to send again (30,000).
+  `directRequests: false` leaves every request to the SDK.
 
 The file backend does not implement fenced writes.
 

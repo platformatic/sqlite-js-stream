@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { Agent, type Dispatcher } from 'undici';
 
 import { marshalHeader, type Header, type Logger } from '@platformatic/sqlite-js-stream';
 
@@ -76,10 +77,7 @@ function sdkClient(t: TestContext, endpoint: string, send: (command: unknown) =>
     sent.push(command);
     return send(command);
   }) as S3Client['send'];
-  t.after(async () => {
-    await DirectRequests.for(client)?.destroy();
-    client.destroy();
-  });
+  t.after(() => client.destroy());
   return { client, sent };
 }
 
@@ -295,4 +293,61 @@ test('a request which fails on a connection used before is sent again directly',
 
   assert.equal(requests.length, 3);
   assert.deepEqual(sent, []);
+});
+
+test('the direct requests are sent with the dispatcher of the options', async (t) => {
+  const { endpoint, requests } = await store(t, (_req, res) => {
+    res.writeHead(200, { etag: '"abc"' }).end();
+  });
+  const { client, sent } = sdkClient(t, endpoint, () => {
+    throw new Error('not expected');
+  });
+  const agent = new Agent({ connections: 1 });
+  t.after(() => agent.close());
+  const dispatched: string[] = [];
+  const dispatcher = agent.compose((dispatch) => (options, handler) => {
+    dispatched.push(`${options.method} ${options.path}`);
+    return dispatch(options, handler);
+  }) as Dispatcher;
+  const replica = new S3ReplicaClient({ bucket: 'bkt', prefix: 'db', client, directRequests: { dispatcher } });
+
+  await replica.writeLtxFile({ level: 0, minTXID: 1n, maxTXID: 1n }, iter(makeBody(1n)));
+
+  assert.deepEqual(dispatched, ['PUT /bkt/db/ltx/0/0000000000000001-0000000000000001.ltx']);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(sent, []);
+});
+
+test('direct requests are tried again once the pause of the options is over', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  let refuse = true;
+  const { endpoint, requests } = await store(t, (_req, res) => {
+    if (refuse) return void res.writeHead(503).end();
+    res.writeHead(200, { etag: '"abc"' }).end();
+  });
+  const { client, sent } = sdkClient(t, endpoint, () => ({ ETag: '"sdk"' }));
+  const replica = new S3ReplicaClient({ bucket: 'bkt', prefix: 'db', client, directRequests: { pause: 5_000 } });
+  const write = (txid: bigint): Promise<unknown> =>
+    replica.writeLtxFile({ level: 0, minTXID: txid, maxTXID: txid }, iter(makeBody(txid)));
+
+  await write(1n);
+  refuse = false;
+  t.mock.timers.tick(4_999);
+  await write(2n);
+  // Refused once, then left to the SDK for the time of the pause
+  assert.equal(requests.length, 1);
+  assert.equal(sent.length, 2);
+
+  t.mock.timers.tick(1);
+  await write(3n);
+  assert.equal(requests.length, 2);
+  assert.equal(sent.length, 2);
+});
+
+test('the options of the direct requests are checked', (t) => {
+  const client = new S3Client({ endpoint: 'http://127.0.0.1:1', forcePathStyle: true, region: 'eu-west-1', credentials });
+  t.after(() => client.destroy());
+  for (const directRequests of [{ connections: 0 }, { connections: 1.5 }, { pause: 0 }, { pause: Number.NaN }]) {
+    assert.throws(() => new S3ReplicaClient({ bucket: 'bkt', client, directRequests }), RangeError);
+  }
 });

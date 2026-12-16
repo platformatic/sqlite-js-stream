@@ -23,19 +23,65 @@ import { createHash, createHmac } from 'node:crypto';
 
 import { PutObjectCommand } from '@aws-sdk/client-s3';
 import type { Logger } from '@platformatic/sqlite-js-stream';
-import { Agent } from 'undici';
+import { Agent, type Dispatcher } from 'undici';
 
-/** How long direct requests are not attempted after one the SDK had to send again. */
-const PAUSE_MS = 30_000;
+/** How direct requests are sent, see {@link DirectRequests.for}. */
+export interface DirectRequestsOptions {
+  /**
+   * The undici dispatcher the requests are sent with, which the caller closes.
+   * By default they are sent with an `Agent` of `connections` connections to
+   * a store, which the clients of the process with the same `connections`
+   * share.
+   */
+  dispatcher?: Dispatcher;
+  /**
+   * The most connections to a store of the default dispatcher. Defaults to
+   * 50, as the AWS SDK does for its own. Not used with a `dispatcher`.
+   */
+  connections?: number;
+  /**
+   * How long, in milliseconds, requests are left to the SDK after one it had
+   * to send again, so that a store which keeps refusing direct requests is
+   * not asked twice for every request. Defaults to 30,000.
+   */
+  pause?: number;
+}
 
-/** The connections to a store, as the SDK's default for its own. */
-const MAX_CONNECTIONS = 50;
+const DEFAULT_PAUSE_MS = 30_000;
+const DEFAULT_CONNECTIONS = 50;
 
 /**
- * The errors of a request whose connection was lost: the store closes the
- * ones it kept idle for too long, and the request sent on one of them fails.
+ * The codes of the errors which tell that the connection of a request was
+ * lost before its answer was read. A store closes the connections it kept
+ * idle for too long, and the client may send a request on one at that very
+ * moment: that request fails although nothing is wrong with it, and is sent
+ * once more, on another connection.
+ *
+ * - `UND_ERR_SOCKET`: undici's own error, the other side closed the
+ *   connection while a request was waiting for its answer.
+ * - `ECONNRESET`: the same, when the store answers with a TCP reset.
+ * - `EPIPE`: the request was being written to a connection already closed.
+ *
+ * Any other error, a refused connection, a timeout, a failed TLS handshake,
+ * is not one of a connection which went stale, and goes to the SDK.
  */
 const CONNECTION_LOST = new Set(['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE']);
+
+/**
+ * The default dispatchers, by their number of connections: the clients of a
+ * process share their connections to a store, and not each a pool of its own.
+ * An idle connection does not keep the process running.
+ */
+const agents = new Map<number, Agent>();
+
+function defaultDispatcher(connections: number): Dispatcher {
+  let agent = agents.get(connections);
+  if (agent === undefined) {
+    agent = new Agent({ connections });
+    agents.set(connections, agent);
+  }
+  return agent;
+}
 
 const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
@@ -72,6 +118,11 @@ interface Response {
   status: number;
   etag: string | undefined;
   body: Uint8Array;
+}
+
+function positiveInteger(name: string, value: number): number {
+  if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`${name} must be a positive integer, got ${value}`);
+  return value;
 }
 
 /**
@@ -170,33 +221,28 @@ async function setting(value: unknown): Promise<unknown> {
   return typeof value === 'function' ? await (value as () => unknown)() : value;
 }
 
-const instances = new WeakMap<object, DirectRequests>();
-
 /** Sends the requests of a write to the buckets of one SDK client. */
 export class DirectRequests {
   private readonly config: SdkConfig;
+  private readonly dispatcher: Dispatcher;
+  private readonly pauseMs: number;
   private readonly targets = new Map<string, Promise<Target | null>>();
-  private agent: Agent | null = null;
   private pausedUntil = 0;
 
-  private constructor(config: SdkConfig) {
+  private constructor(config: SdkConfig, options: DirectRequestsOptions) {
     this.config = config;
+    this.pauseMs = positiveInteger('pause', options.pause ?? DEFAULT_PAUSE_MS);
+    this.dispatcher =
+      options.dispatcher ?? defaultDispatcher(positiveInteger('connections', options.connections ?? DEFAULT_CONNECTIONS));
   }
 
   /**
-   * The direct requests of a client, shared by every replica client which
-   * uses it, as its connections are. `null` for a client which is not an AWS
+   * The direct requests of a client. `null` for a client which is not an AWS
    * SDK v3 one, e.g. a fake injected by a test: it gets every request.
    */
-  static for(client: unknown): DirectRequests | null {
+  static for(client: unknown, options: DirectRequestsOptions = {}): DirectRequests | null {
     const config = sdkConfig(client);
-    if (config === null) return null;
-    let direct = instances.get(client as object);
-    if (direct === undefined) {
-      direct = new DirectRequests(config);
-      instances.set(client as object, direct);
-    }
-    return direct;
+    return config === null ? null : new DirectRequests(config, options);
   }
 
   /**
@@ -233,18 +279,8 @@ export class DirectRequests {
     return this.pause('GET', key, `status ${res.status}`, logger);
   }
 
-  /**
-   * Closes the connections, once the requests in flight are answered.
-   * Requests may still be sent afterwards, on new connections.
-   */
-  async destroy(): Promise<void> {
-    const agent = this.agent;
-    this.agent = null;
-    await agent?.close();
-  }
-
   private pause(method: string, key: string, reason: unknown, logger: Logger): null {
-    this.pausedUntil = Date.now() + PAUSE_MS;
+    this.pausedUntil = Date.now() + this.pauseMs;
     logger.debug('s3 direct request not answered as expected, sending it through the SDK', { method, key, reason });
     return null;
   }
@@ -280,8 +316,7 @@ export class DirectRequests {
       try {
         return await this.send(target, method, path, headers, body);
       } catch (err) {
-        // A connection the store closed while it was idle fails the request sent on it: once more, on another one.
-        // Both requests can be sent twice: a GET, and a PUT of a whole object.
+        // See CONNECTION_LOST. Both requests can be sent twice: a GET, and a PUT of a whole object.
         if (!CONNECTION_LOST.has((err as { code?: string }).code ?? '')) throw err;
         logger.debug('s3 direct request failed on a lost connection, sending it again', { method, key, err });
         return await this.send(target, method, path, headers, body);
@@ -353,13 +388,8 @@ export class DirectRequests {
     headers: Record<string, string>,
     body: Uint8Array | null,
   ): Promise<Response> {
-    this.agent ??= new Agent({ connections: MAX_CONNECTIONS });
-    const res = await this.agent.request({ origin: target.origin, method, path, headers, body });
+    const res = await this.dispatcher.request({ origin: target.origin, method, path, headers, body });
     const etag = res.headers.etag;
-    return {
-      status: res.statusCode,
-      etag: Array.isArray(etag) ? etag[0] : etag,
-      body: new Uint8Array(await res.body.arrayBuffer()),
-    };
+    return { status: res.statusCode, etag: Array.isArray(etag) ? etag[0] : etag, body: await res.body.bytes() };
   }
 }

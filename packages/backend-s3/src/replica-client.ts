@@ -69,7 +69,7 @@ import {
   type WriteLTXFileOptions,
 } from '@platformatic/sqlite-js-stream';
 
-import { DirectRequests } from './direct.ts';
+import { DirectRequests, type DirectRequestsOptions } from './direct.ts';
 import { isConditionalConflict, isNotFound, isPreconditionFailed, readBody } from './util.ts';
 
 /** The strategy identifier reported by {@link S3ReplicaClient.type}. */
@@ -127,8 +127,13 @@ export interface S3ReplicaClientOptions {
    * not answered as expected: it retries and reports errors as before. The
    * upload is signed with the SHA-256 of the file, which the store checks, in
    * place of the SDK's CRC32 checksum. Defaults to true.
+   *
+   * An object in place of `true` says how they are sent: the undici
+   * `dispatcher`, or the `connections` of the default one (50), and the
+   * `pause` in milliseconds after a request the SDK had to send again
+   * (30,000).
    */
-  directRequests?: boolean;
+  directRequests?: boolean | DirectRequestsOptions;
   /**
    * Fenced-write generation, or `null` (the default) to disable fencing. Set
    * by {@link S3ReplicaClient.registerGeneration}; when set, uploads and
@@ -383,7 +388,10 @@ export class S3ReplicaClient implements ReplicaClient {
     this.prefix = normalizePrefix(opts.prefix ?? '');
     this.generation = opts.generation ?? null;
     this.client = createClient(opts);
-    this.direct = opts.directRequests === false ? null : DirectRequests.for(this.client);
+    this.direct =
+      opts.directRequests === false
+        ? null
+        : DirectRequests.for(this.client, opts.directRequests === true ? {} : opts.directRequests);
   }
 
   type(): string {
