@@ -237,6 +237,23 @@ const replica = new Replica('/data/app.db', client, undefined, {
 Pages are copied as-is, so the replica stays encrypted and a restored database
 opens with the same key.
 
+### Syncing without fsync
+
+A sync writes the new transactions to a local LTX file, fsyncs it, then
+uploads it, and returns once the replica has it. The fsync protects one case:
+a file which was written and not uploaded yet when the machine stops, which
+the next sync uploads. To skip it:
+
+```js
+const replica = new Replica('/data/app.db', client, undefined, { fsync: false });
+```
+
+Without it, such a file may be empty or cut short after a power loss or a
+kernel crash, and it must not be uploaded. Turn it off only where the database
+and its local files do not outlive the machine, or are thrown away and
+restored from the replica after it stopped. A crash of the process alone loses
+nothing either way.
+
 ### S3 upload strategy
 
 The `@platformatic/sqlite-js-stream-s3` addon provides an S3 replica client. Import it
