@@ -141,13 +141,12 @@ export interface S3ReplicaClientOptions {
    * no `If-None-Match`, a condition S3 takes longer to answer than a plain
    * write, and a listing knows the generation of such a file from its name,
    * without a HeadObject. The files of the other levels keep their names and
-   * their conditional writes.
+   * their conditional writes. Defaults to true.
    *
-   * Every version from this one reads these names, with or without the
-   * option. An earlier version does not: it skips the files, takes the
-   * replica for a shorter one, and a writer of that version then fences out
-   * the transactions it did not see. Turn the option on only once nothing
-   * reads or writes the bucket with an earlier version. Defaults to false.
+   * Every client reads both names, whatever the option. A version before
+   * this one does not: it skips these files and takes the replica for a
+   * shorter one. `false` keeps the plain names, for a bucket such a version
+   * still reads or writes.
    */
   generationInKey?: boolean;
   /**
@@ -441,7 +440,7 @@ export class S3ReplicaClient implements ReplicaClient {
       opts.directRequests === false
         ? null
         : DirectRequests.for(this.client, opts.directRequests === true ? {} : opts.directRequests);
-    this.generationInKey = opts.generationInKey ?? false;
+    this.generationInKey = opts.generationInKey ?? true;
   }
 
   type(): string {

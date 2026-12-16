@@ -76,8 +76,9 @@ function putGenerationObject(s3: MemoryS3, generation: bigint, fences: readonly 
   });
 }
 
+// These tests count the requests of files under their plain names, whose generation is asked to the store
 function newClient(s3: MemoryS3, generation: bigint | null = null): S3ReplicaClient {
-  return new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation });
+  return new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation, generationInKey: false });
 }
 
 function name(info: FileInfo): string {
@@ -840,7 +841,7 @@ test('a real store: the position and the listing of more than a page of files', 
     counts.lists = 0;
     counts.heads = 0;
   };
-  const client = (generation: bigint | null = null): S3ReplicaClient => new S3ReplicaClient({ bucket, prefix, client: counting, generation });
+  const client = (generation: bigint | null = null): S3ReplicaClient => new S3ReplicaClient({ bucket, prefix, client: counting, generation, generationInKey: false });
 
   const owner = client(1n);
   assert.equal(await owner.registerGeneration(1n), 0n);

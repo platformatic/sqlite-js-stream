@@ -149,16 +149,16 @@ test('a fenced write sends its upload and its read of the generation without the
 
   const [put, get] = requests;
   assert.equal(put.method, 'PUT');
-  assert.equal(put.url, '/bkt/my%20db/ltx/0/0000000000000007-0000000000000007.ltx');
+  assert.equal(put.url, '/bkt/my%20db/ltx/0/0000000000000007-0000000000000007.g0000000000000001.ltx');
   assert.deepEqual(put.body, Buffer.from(body));
-  assert.equal(put.headers['if-none-match'], '*');
+  assert.equal(put.headers['if-none-match'], undefined);
   assert.equal(put.headers['x-amz-meta-ltx-generation'], '1');
   assert.equal(put.headers['x-amz-meta-ltx-timestamp'], '1700000000000');
   assert.equal(put.headers['content-length'], String(body.length));
   assert.equal(put.headers['x-amz-content-sha256'], createHash('sha256').update(body).digest('hex'));
   assert.match(
     String(put.headers.authorization),
-    /^AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE\/\d{8}\/eu-west-1\/s3\/aws4_request, SignedHeaders=content-type;host;if-none-match;x-amz-content-sha256;x-amz-date;x-amz-meta-ltx-generation;x-amz-meta-ltx-timestamp, Signature=[0-9a-f]{64}$/,
+    /^AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE\/\d{8}\/eu-west-1\/s3\/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-meta-ltx-generation;x-amz-meta-ltx-timestamp, Signature=[0-9a-f]{64}$/,
   );
 
   assert.equal(get.method, 'GET');
@@ -188,7 +188,7 @@ test('an upload refused because the file is there is handled as with the SDK', a
     ContentLength: 103,
     ETag: '"abc"',
   }));
-  const replica = new S3ReplicaClient({ bucket: 'bkt', prefix: 'db', client, generation: 1n });
+  const replica = new S3ReplicaClient({ bucket: 'bkt', prefix: 'db', client, generation: 1n, generationInKey: false });
 
   const info = await replica.writeLtxFile({ level: 0, minTXID: 7n, maxTXID: 7n }, iter(makeBody(7n)));
 
