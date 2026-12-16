@@ -440,7 +440,8 @@ directory:
   answers sooner than a larger one. Only the file of a small transaction of a
   small database is that small. Clients read both forms;
   `smallUploads: false` keeps the files as they are written locally, for a
-  bucket which something else reads.
+  bucket which something else reads. The size is the one measured on S3 in
+  us-east-1: `smallUploads: { limit }` sets another one, up to 4,096 bytes.
 
 The file backend does not implement fenced writes.
 

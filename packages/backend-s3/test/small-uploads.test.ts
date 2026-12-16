@@ -13,7 +13,12 @@ import { GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 
 import { fetchLtxHeader, marshalHeader, Replica, type FileInfo, type Header } from '@platformatic/sqlite-js-stream';
 
-import { S3ReplicaClient, SMALL_OBJECT_LIMIT, type S3ReplicaClientOptions } from '../src/index.ts';
+import {
+  S3ReplicaClient,
+  MAX_SMALL_OBJECT_LIMIT,
+  SMALL_OBJECT_LIMIT,
+  type S3ReplicaClientOptions,
+} from '../src/index.ts';
 import { MemoryS3 } from './helpers/memory-s3.ts';
 import { createWALDB } from './helpers/db.ts';
 
@@ -136,7 +141,7 @@ test('a compressed file is read whole or by ranges of the file, by its writer an
   const commands = sent();
   assert.equal(commands.length, 1);
   assert.ok(commands[0] instanceof GetObjectCommand);
-  assert.equal(commands[0].input.Range, undefined);
+  assert.equal(commands[0].input.Range, `bytes=0-${MAX_SMALL_OBJECT_LIMIT}`);
 });
 
 test('a reader which lists the files reads the compressed ones', async () => {
@@ -169,13 +174,10 @@ test('a file which does not fit in a small object is stored as it is', async () 
   assert.deepEqual(stored.body, body);
   assert.deepEqual(stored.metadata, {});
 
-  // Its ranges are those of the object: one request, with the range
+  // A reader cannot tell it from a compressed one by its size: it is read whole, in one request
   sent();
   assert.deepEqual(await read(writer, 1n, 200, 50), body.subarray(200, 250));
-  const commands = sent();
-  assert.equal(commands.length, 1);
-  assert.ok(commands[0] instanceof GetObjectCommand);
-  assert.equal(commands[0].input.Range, 'bytes=200-249');
+  assert.equal(sent().length, 1);
 });
 
 test('the metadata of a file under its plain name counts towards the size of the object', async () => {
@@ -240,11 +242,60 @@ test('smallUploads: false stores the files as they are, with their metadata, and
   assert.deepEqual(await read(plain, 1n, 130, 10), first.subarray(130, 140));
 });
 
+test('smallUploads.limit is the size up to which a file is stored compressed, and no reader needs to know it', async () => {
+  const { s3, client } = setup();
+  const body = Buffer.from(makeBody(1n, randomBytes(400)));
+
+  const writer = client(null);
+  await writer.registerGeneration(1n);
+  await write(writer, 1n, body);
+  assert.deepEqual(s3.objects.get(generationKey(1n, 1n))!.body, body);
+
+  const larger = client(1n, { smallUploads: { limit: 1024 } });
+  await write(larger, 2n, Buffer.from(makeBody(2n, randomBytes(400))));
+  const stored = s3.objects.get(generationKey(2n, 1n))!;
+  assert.equal(stored.body.subarray(0, 4).toString(), 'LTXZ');
+  assert.ok(stored.body.length > SMALL_OBJECT_LIMIT && stored.body.length <= 1024, `${stored.body.length} bytes`);
+
+  // A client with the default limit reads it, whole and by ranges, listed or not
+  const second = Buffer.from(inflateRawSync(stored.body.subarray(4)));
+  const reader = client(null);
+  assert.deepEqual(await read(reader, 2n, 450, 30), second.subarray(450, 480));
+  assert.deepEqual(await read(reader, 2n), second);
+  assert.deepEqual(await read(client(null), 2n), second);
+});
+
+test('smallUploads.limit must be an integer from 1 to the largest limit', () => {
+  for (const limit of [0, -1, 1.5, Number.NaN, MAX_SMALL_OBJECT_LIMIT + 1]) {
+    const options = { bucket: 'b', client: new MemoryS3(), smallUploads: { limit } };
+    assert.throws(() => new S3ReplicaClient(options), RangeError);
+  }
+});
+
+test('a range of a large level-0 file is read without the rest of the file', async () => {
+  const { client, sent } = setup();
+  const writer = client(null);
+  await writer.registerGeneration(1n);
+  const body = Buffer.from(makeBody(1n, randomBytes(3 * MAX_SMALL_OBJECT_LIMIT)));
+  await write(writer, 1n, body);
+
+  for (const reader of [writer, client(null)]) {
+    assert.deepEqual(await read(reader, 1n, 5000, 100), body.subarray(5000, 5100));
+    assert.deepEqual(await read(reader, 1n, body.length + 1, 10), Buffer.alloc(0));
+  }
+  sent();
+  assert.deepEqual(await read(writer, 1n, 5000, 100), body.subarray(5000, 5100));
+  const commands = sent();
+  assert.equal(commands.length, 1);
+  assert.ok(commands[0] instanceof GetObjectCommand);
+  assert.equal(commands[0].input.Range, 'bytes=5000-5099');
+});
+
 test('a file written again in the other form is read by a client which remembers the first one', async () => {
   const { s3, client, sent } = setup();
   const writer = client(null);
   await writer.registerGeneration(1n);
-  const large = Buffer.from(makeBody(1n, randomBytes(400)));
+  const large = Buffer.from(makeBody(1n, randomBytes(3 * MAX_SMALL_OBJECT_LIMIT)));
   await write(writer, 1n, large);
   const reader = client(null);
   assert.deepEqual(await read(reader, 1n, 100, 20), large.subarray(100, 120));
