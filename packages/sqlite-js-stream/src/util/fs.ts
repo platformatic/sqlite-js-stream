@@ -35,6 +35,7 @@ export class FileSink implements ByteSink {
   private buf: Uint8Array;
   private pos = 0;
   private filePos = 0;
+  private wholeFile: Uint8Array | null = null;
 
   constructor(fh: FileHandle, chunkSize = 256 * 1024) {
     this.fh = fh;
@@ -64,10 +65,24 @@ export class FileSink implements ByteSink {
     this.pos = 0;
   }
 
-  /** Flushes any remaining buffered bytes and fsyncs the file. */
-  async flush(): Promise<void> {
+  /**
+   * Flushes any remaining buffered bytes and fsyncs the file, unless `fsync`
+   * is false: the file then survives the process, not the machine.
+   */
+  async flush(fsync = true): Promise<void> {
+    // A file which fits the buffer was never written before this: its bytes are all here.
+    if (this.filePos === 0) this.wholeFile = this.buf.slice(0, this.pos);
     this.flushSync();
-    await this.fh.sync();
+    if (fsync) await this.fh.sync();
+  }
+
+  /**
+   * The bytes of the file, once flushed, when all of it fitted the buffer:
+   * who needs them right after does not read the file back. `null` for a
+   * larger file. The sink must not be written to afterwards.
+   */
+  whole(): Uint8Array | null {
+    return this.wholeFile;
   }
 }
 

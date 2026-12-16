@@ -323,6 +323,11 @@ export interface ReplicaRunOptions {
   l0RetentionCheckIntervalMs?: number;
 }
 
+/** A body of one chunk. */
+async function* once(bytes: Uint8Array): AsyncIterable<Uint8Array> {
+  yield bytes;
+}
+
 /** Constant intervals for compaction levels beyond the 4-level default. */
 const HIGHER_LEVEL_INTERVAL_MS = 3_600_000;
 
@@ -355,6 +360,7 @@ export class Replica {
   private leaseTimer: NodeJS.Timeout | null = null;
   private runActive = false;
   private openReader: OpenReader | undefined;
+  private fsync: boolean;
   private supersededError: ErrGenerationSuperseded | null = null;
   // The paged restore filling the database, if any, and the paged VFS once loaded
   private paged: PagedRestore | null = null;
@@ -380,6 +386,18 @@ export class Replica {
        * position is read from the replica.
        */
       position?: bigint;
+      /**
+       * Whether a sync fsyncs the level-0 file it writes locally before
+       * uploading it. Defaults to true. A sync returns once the replica has
+       * the file, so the fsync protects one thing: a file which was written
+       * and not uploaded yet when the machine stops, and which the next sync
+       * uploads. Without it such a file may be empty or cut short after a
+       * power loss or a kernel crash, and it must not be uploaded: turn it off
+       * only where the database and its local files do not outlive the
+       * machine, or are thrown away and restored from the replica after it
+       * stopped. A crash of the process alone loses nothing either way.
+       */
+      fsync?: boolean;
     } = {},
   ) {
     this.path = path;
@@ -403,6 +421,7 @@ export class Replica {
       this.leasePrimary = false;
     }
     this.openReader = options.openReader;
+    this.fsync = options.fsync ?? true;
   }
 
   /** Leaser optionally bounds this replica to a single primary across hosts. */
@@ -491,7 +510,7 @@ export class Replica {
     const vfs = this.paged !== null ? this.pagedVfs : null;
     const openReader: OpenReader | undefined =
       this.openReader ?? (vfs !== null ? (path) => new DatabaseSync(vfs.databaseUri(path), { readOnly: true }) : undefined);
-    const db = await LocalDatabase.open(this.path, openReader);
+    const db = await LocalDatabase.open(this.path, openReader, { fsync: this.fsync });
     const paged = this.paged;
     if (paged !== null) db.setPageLoader((pgno) => paged.load(pgno));
     this.db = db;
@@ -545,6 +564,8 @@ export class Replica {
     await this.client.init();
     const db = await this.localDb();
     const info = await db.sync();
+    // The bytes of a small file which was just written: its upload does not read it back.
+    const written = info !== null ? db.takeSynced(info.maxTXID) : null;
     // A file which was just written is the newest one: the local position is
     // not read again from the local files.
     const dbPos = info !== null ? info.maxTXID : await db.pos();
@@ -556,7 +577,7 @@ export class Replica {
     }
 
     for (let txID = remotePos + 1n; txID <= dbPos; txID = (await this.pos()) + 1n) {
-      await this.uploadLtxFile(0, txID, txID);
+      await this.uploadLtxFile(0, txID, txID, info !== null && txID === info.maxTXID ? written : null);
       this.posValue = txID;
     }
     return info;
@@ -853,8 +874,27 @@ export class Replica {
     return { localTXID, remoteTXID, inSync: localTXID === remoteTXID };
   }
 
-  /** Uploads a single local LTX file to the client. */
-  private async uploadLtxFile(level: number, minTXID: bigint, maxTXID: bigint): Promise<FileInfo> {
+  /**
+   * Uploads a single local LTX file to the client. `bytes` are the bytes of
+   * the file when the caller holds them: the file is then not read.
+   */
+  private async uploadLtxFile(
+    level: number,
+    minTXID: bigint,
+    maxTXID: bigint,
+    bytes: Uint8Array | null = null,
+  ): Promise<FileInfo> {
+    if (bytes !== null) {
+      let info: FileInfo;
+      try {
+        info = await this.client.writeLtxFile({ level, minTXID, maxTXID }, once(bytes));
+      } catch (err) {
+        this.noteSuperseded(err);
+        throw err;
+      }
+      this.logger.debug('ltx file uploaded', { level, minTXID, maxTXID, size: info.size });
+      return info;
+    }
     const p = (await this.localDb()).ltxPath(level, minTXID, maxTXID);
     // Stream the local LTX file straight to the client (no whole-file buffer).
     const stream = createReadStream(p);

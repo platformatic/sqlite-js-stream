@@ -65,6 +65,19 @@ export interface ReaderConnection {
  */
 export type OpenReader = (path: string) => ReaderConnection;
 
+/** Options of {@link LocalDatabase.open}. */
+export interface LocalDatabaseOptions {
+  /**
+   * Whether the level-0 file of a sync is fsynced before it is published.
+   * Defaults to true. Without it a sync does not wait for the disk, and the
+   * file survives a crash of the process, not one of the machine: after a
+   * power loss or a kernel crash a local file may be empty or cut short. To
+   * turn off only where the local files are then thrown away with the
+   * database, which is restored from the replica.
+   */
+  fsync?: boolean;
+}
+
 /**
  * PageLoader makes a page present in the database file, while a paged restore
  * fills it. It returns undefined when the page is already present.
@@ -329,6 +342,12 @@ export class LocalDatabase {
    */
   private last: SyncState | null = null;
 
+  /** Whether a level-0 file is fsynced before it is published, see {@link LocalDatabaseOptions.fsync}. */
+  private readonly fsync: boolean;
+
+  /** The bytes of the level-0 file the last sync published, when it is a small one, see {@link takeSynced}. */
+  private synced: { txID: bigint; bytes: Uint8Array } | null = null;
+
   /** The last sync or snapshot of this instance which runs or waits, see {@link exclusive}. */
   private queue: Promise<void> = Promise.resolve();
 
@@ -361,11 +380,12 @@ export class LocalDatabase {
     return null;
   }
 
-  private constructor(path: string, metaPath: string, pageSize: number, openReader: OpenReader) {
+  private constructor(path: string, metaPath: string, pageSize: number, openReader: OpenReader, fsync: boolean) {
     this.path = path;
     this.metaPath = metaPath;
     this.pageSize = pageSize;
     this.openReader = openReader;
+    this.fsync = fsync;
   }
 
   /**
@@ -374,7 +394,11 @@ export class LocalDatabase {
    * header; a missing file falls back to the default page size. `openReader`
    * overrides the connection used to pin read snapshots.
    */
-  static async open(path: string, openReader: OpenReader = defaultOpenReader): Promise<LocalDatabase> {
+  static async open(
+    path: string,
+    openReader: OpenReader = defaultOpenReader,
+    options: LocalDatabaseOptions = {},
+  ): Promise<LocalDatabase> {
     const metaPath = `${path}-litestream`;
     await mkdirAll(nodePath.join(metaPath, 'ltx', '0'));
 
@@ -389,7 +413,7 @@ export class LocalDatabase {
       /* database not present yet; use default page size */
     }
 
-    return new LocalDatabase(path, metaPath, pageSize, openReader);
+    return new LocalDatabase(path, metaPath, pageSize, openReader, options.fsync ?? true);
   }
 
   /** WalPath returns the path to the database's WAL file. */
@@ -574,6 +598,19 @@ export class LocalDatabase {
    */
   invalidate(): void {
     this.last = null;
+    this.synced = null;
+  }
+
+  /**
+   * Returns the bytes of the level-0 file of `txID` if it is the one the last
+   * sync published and it is a small one, and forgets them: an upload which
+   * directly follows the sync does not read the file back. `null` otherwise,
+   * and the file is then to be read.
+   */
+  takeSynced(txID: bigint): Uint8Array | null {
+    const synced = this.synced;
+    this.synced = null;
+    return synced !== null && synced.txID === txID ? synced.bytes : null;
   }
 
   /**
@@ -685,6 +722,7 @@ export class LocalDatabase {
     } = (await this.currentState()) ?? { max: await this.maxFile(), base: await this.baseTXID() };
     const pos = known.max === null || known.max.maxTXID < known.base ? known.base : known.max.maxTXID;
     const txID = pos + 1n;
+    this.synced = null;
 
     this.beginRead();
     let dbHandle: FileHandle | null = null;
@@ -817,7 +855,7 @@ export class LocalDatabase {
         await this.writePagesFromWAL(enc, pageSize, finalCommit, prevCommit, lockPg, pageMap, walBuf, dbHandle);
       }
       enc.close();
-      await sink.flush();
+      await sink.flush(this.fsync);
       await fh.close();
 
       if (!(await publish(tmp, filename))) {
@@ -835,8 +873,10 @@ export class LocalDatabase {
         changed: await levelZeroChange(this.ltxLevelDir(0)),
       };
 
-      const size = (await stat(filename)).size;
-      return { level: 0, minTXID: txID, maxTXID: txID, size, createdAt: Date.now() };
+      const bytes = sink.whole();
+      if (bytes !== null) this.synced = { txID, bytes };
+
+      return { level: 0, minTXID: txID, maxTXID: txID, size: sink.length, createdAt: Date.now() };
       } catch (err) {
         await fh.close().catch(() => {});
         await rm(tmp, { force: true }).catch(() => {});
