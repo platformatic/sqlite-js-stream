@@ -109,7 +109,8 @@ test('a level-0 file is written under a key with its generation, with no conditi
 
   assert.deepEqual([info.level, info.minTXID, info.maxTXID], [0, 1n, 1n]);
   assert.equal(s3.objects.has(plainKey(1n)), false);
-  assert.equal(s3.objects.get(generationKey(1n, 3n))?.metadata['ltx-generation'], '3');
+  // The name says the generation: the object carries no metadata
+  assert.deepEqual(s3.objects.get(generationKey(1n, 3n))?.metadata, {});
 
   // The upload, then the look at the generation which acknowledges it: nothing else.
   const commands = sent();

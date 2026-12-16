@@ -33,6 +33,7 @@
  */
 
 import { Readable } from 'node:stream';
+import { deflateSync, inflateSync } from 'node:zlib';
 
 import {
   S3Client,
@@ -105,6 +106,25 @@ export interface S3WriteLtxFilesOptions {
   concurrency?: number;
 }
 
+/** How the level-0 files are uploaded as small objects, see {@link S3ReplicaClientOptions.smallUploads}. */
+export interface SmallUploadsOptions {
+  /**
+   * The size, in bytes, up to which the store answers an upload sooner: the
+   * body of the object plus the names and the values of its metadata.
+   * Defaults to {@link SMALL_OBJECT_LIMIT}, and is at most
+   * {@link MAX_SMALL_OBJECT_LIMIT}.
+   */
+  limit?: number;
+  /**
+   * The largest file, in bytes, which is compressed to see whether it fits
+   * in `limit`. The compression is synchronous, and is wasted on a file
+   * which does not fit: about 40 microseconds for 4 KiB which do not
+   * compress, and 1 ms for 64 KiB. Defaults to
+   * {@link SMALL_UPLOAD_MAX_FILE_SIZE}.
+   */
+  maxFileSize?: number;
+}
+
 /** Configuration for {@link S3ReplicaClient}. */
 export interface S3ReplicaClientOptions {
   /** S3 bucket name. Required. */
@@ -163,6 +183,15 @@ export interface S3ReplicaClientOptions {
    * one for each. Defaults to 10,000, about 1 MB when full.
    */
   fileKeyCacheSize?: number;
+  /**
+   * Whether the level-0 files are uploaded in their smallest form, which S3
+   * answers sooner: without metadata when the name has the generation, and
+   * compressed when that makes the object a small one. Defaults to true.
+   *
+   * Every client reads both forms, whatever the option. `false` is for a
+   * bucket which an older version or another program reads.
+   */
+  smallUploads?: boolean | SmallUploadsOptions;
   /**
    * Fenced-write generation, or `null` (the default) to disable fencing. Set
    * by {@link S3ReplicaClient.registerGeneration}; when set, uploads and
@@ -270,6 +299,168 @@ function createClient(opts: {
   );
 }
 
+/**
+ * The size up to which S3 answers an upload about 6 ms sooner: body plus
+ * metadata names and values. Not documented: measured in us-east-1 in
+ * December 2026, see {@link SmallUploadsOptions.limit}.
+ */
+export const SMALL_OBJECT_LIMIT = 172;
+
+/**
+ * The largest {@link SmallUploadsOptions.limit}. A reader does not know the
+ * limit of the writer: it takes any level-0 object up to this size for one
+ * which may be compressed, and reads it whole.
+ *
+ * It is a constant and not an option on purpose: every client of a bucket
+ * must agree on it. A reader with a smaller value than a writer would take a
+ * compressed file for a plain one.
+ */
+export const MAX_SMALL_OBJECT_LIMIT = 4096;
+
+/** The default {@link SmallUploadsOptions.maxFileSize}: a page of SQLite, which holds the small writes. */
+export const SMALL_UPLOAD_MAX_FILE_SIZE = 4096;
+
+/** The length of the header of a zlib stream. It tells a compressed file from an LTX file, which starts with `LTX1`. */
+const ZLIB_HEADER_SIZE = 2;
+
+/** The compressed form of an LTX file: a zlib stream, whose header and checksum take 6 bytes. */
+function compressFile(bytes: Uint8Array): Uint8Array {
+  return deflateSync(bytes, { level: 9 });
+}
+
+/** Whether the bytes of an object start as a zlib stream does: deflate, a window of 32 KiB, and a valid check. */
+function isCompressed(bytes: Uint8Array): boolean {
+  return bytes.length >= ZLIB_HEADER_SIZE && bytes[0] === 0x78 && ((bytes[0] << 8) | bytes[1]) % 31 === 0;
+}
+
+/** The LTX file of a level-0 object, which holds it as it is or compressed. */
+function expandFile(bytes: Uint8Array): Uint8Array {
+  return isCompressed(bytes) ? inflateSync(bytes) : bytes;
+}
+
+/** The same bytes as a `Buffer`, which the readers of a file expect, without a copy. */
+function asBuffer(bytes: Uint8Array): Buffer {
+  return Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+/**
+ * The body of an object whose size the store did not tell, read a part at a
+ * time: enough of it to tell what the object is, then the rest as a stream,
+ * so that a large one is never held in memory.
+ */
+class BodyReader {
+  private readonly body: unknown;
+  private readonly logger: Logger;
+  private readonly chunks: AsyncIterator<Uint8Array>;
+  private held: Uint8Array[] = [];
+  private length = 0;
+  /** Whether the body was read to its end. */
+  ended = false;
+
+  constructor(body: unknown, logger: Logger) {
+    this.body = body;
+    this.logger = logger;
+    const source = body instanceof Uint8Array ? Readable.from([body]) : (body as AsyncIterable<Uint8Array>);
+    this.chunks = source[Symbol.asyncIterator]();
+  }
+
+  /**
+   * Reads until `wanted` bytes are held or the body ends, and returns what
+   * is held: `wanted` bytes or more, as the chunks come, unless the body
+   * ended before.
+   */
+  async upTo(wanted: number): Promise<Buffer> {
+    while (this.length < wanted && !this.ended) {
+      const next = await this.chunks.next();
+      if (next.done) this.ended = true;
+      else {
+        this.held.push(next.value);
+        this.length += next.value.length;
+      }
+    }
+    return this.held.length === 1 ? asBuffer(this.held[0]) : Buffer.concat(this.held);
+  }
+
+  /** What is held, then what is left of the body, read as its reader asks for it. */
+  rest(): Readable {
+    let head: Uint8Array | null = this.length > 0 ? Buffer.concat(this.held) : null;
+    this.held = [];
+    let pulling = false;
+    const pull = async (stream: Readable): Promise<void> => {
+      try {
+        while (!this.ended && !stream.destroyed) {
+          const next = await this.chunks.next();
+          if (stream.destroyed) return;
+          if (next.done) this.ended = true;
+          else if (!stream.push(next.value)) return;
+        }
+        if (this.ended) stream.push(null);
+      } catch (err) {
+        stream.destroy(err as Error);
+      } finally {
+        pulling = false;
+      }
+    };
+    return new Readable({
+      read() {
+        if (head !== null) {
+          const first = head;
+          head = null;
+          if (!this.push(first)) return;
+        }
+        if (pulling) return;
+        pulling = true;
+        void pull(this);
+      },
+      // The body is closed when the destruction starts, not when it is done: the stream may be waiting for a chunk
+      // which never comes, or may never have been read. Its connection is free again.
+      destroy: (err, callback) => {
+        this.close();
+        callback(err);
+      },
+    });
+  }
+
+  /** Closes the body, whose connection is then free: what is left of it is not read. */
+  close(): void {
+    const source = this.body as { destroy?: () => void };
+    if (typeof source.destroy === 'function') source.destroy();
+    else {
+      this.chunks.return?.().catch((err: unknown) => this.logger.debug('cannot close the body of an object', { err }));
+    }
+  }
+}
+
+/**
+ * The file of a level-0 object whose size the store did not tell. No more of
+ * it is read than a small object has: a longer one is not compressed, and is
+ * passed on as it comes, without being held in memory.
+ */
+async function expandUnsized(body: unknown, logger: Logger): Promise<Readable | Uint8Array> {
+  const reader = new BodyReader(body, logger);
+  const head = await reader.upTo(MAX_SMALL_OBJECT_LIMIT + 1);
+  if (head.length <= MAX_SMALL_OBJECT_LIMIT) return expandFile(head);
+  return reader.ended ? head : reader.rest();
+}
+
+/** A zero size reads to the end of the expanded file. */
+function filePart(file: Uint8Array, offset: number, size: number): Uint8Array {
+  return file.subarray(offset, size > 0 ? offset + size : file.length);
+}
+
+/** The bytes the metadata of an object takes of {@link SmallUploadsOptions.limit}. */
+function metadataSize(metadata: Record<string, string>): number {
+  let size = 0;
+  for (const [name, value] of Object.entries(metadata)) size += name.length + value.length;
+  return size;
+}
+
+/** The total size of the object a ranged read answered a part of, from its `Content-Range`, or null. */
+function totalSize(contentRange: string | undefined): number | null {
+  const total = /\/(\d+)$/.exec(contentRange ?? '')?.[1];
+  return total === undefined ? null : Number(total);
+}
+
 /** Retries of a conditional write that keeps conflicting with concurrent ones. */
 const MAX_CONDITIONAL_ATTEMPTS = 10;
 
@@ -343,8 +534,16 @@ const GENERATION_NAME_RE = /^([0-9a-f]{16}-[0-9a-f]{16})\.g([0-9a-f]{16})\.ltx$/
 /** The most level-0 files whose key is remembered, see {@link S3ReplicaClientOptions.fileKeyCacheSize}. */
 const DEFAULT_FILE_KEY_CACHE_SIZE = 10_000;
 
-/** The generation in the name of a level-0 file, `null` for a name without one, by replica client and file name. */
-type FileKeyCache = LRUMapWithDelete<string, bigint | null>;
+/** What is remembered of a level-0 file. */
+interface RememberedFile {
+  /** The generation in the name of the file, `null` for a name without one. */
+  generation: bigint | null;
+  /** Whether its object is at most {@link MAX_SMALL_OBJECT_LIMIT} bytes, and so may hold the file compressed. */
+  small: boolean;
+}
+
+/** The level-0 files which are remembered, by replica client and file name. */
+type FileKeyCache = LRUMapWithDelete<string, RememberedFile>;
 
 /**
  * The caches, by their size: the replica clients of a process which ask for
@@ -443,6 +642,12 @@ export class S3ReplicaClient implements ReplicaClient {
   private readonly objectGenerations = new Map<string, bigint>();
   /** Whether the level-0 files of a fenced write are named after its generation. */
   private generationInKey: boolean;
+  /** Whether the level-0 files are uploaded in their smallest form. */
+  private readonly smallUploads: boolean;
+  /** The size up to which an object is a small one for the store. */
+  private readonly smallObjectLimit: number;
+  /** The largest file which is compressed to see whether it fits. */
+  private readonly smallUploadMaxFileSize: number;
   /**
    * Where the level-0 files this client listed or wrote are: the generation
    * in the name of each, `null` for a name without one. A range has one
@@ -486,6 +691,18 @@ export class S3ReplicaClient implements ReplicaClient {
       throw new RangeError(`fileKeyCacheSize must be a positive integer, got ${fileKeyCacheSize}`);
     }
     this.fileKeyCacheSize = fileKeyCacheSize;
+    this.smallUploads = opts.smallUploads !== false;
+    const small = typeof opts.smallUploads === 'object' ? opts.smallUploads : {};
+    const limit = small.limit ?? SMALL_OBJECT_LIMIT;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_SMALL_OBJECT_LIMIT) {
+      throw new RangeError(`smallUploads.limit must be an integer from 1 to ${MAX_SMALL_OBJECT_LIMIT}, got ${limit}`);
+    }
+    this.smallObjectLimit = limit;
+    const maxFileSize = small.maxFileSize ?? SMALL_UPLOAD_MAX_FILE_SIZE;
+    if (!Number.isSafeInteger(maxFileSize) || maxFileSize < 1) {
+      throw new RangeError(`smallUploads.maxFileSize must be a positive integer, got ${maxFileSize}`);
+    }
+    this.smallUploadMaxFileSize = maxFileSize;
   }
 
   type(): string {
@@ -539,13 +756,13 @@ export class S3ReplicaClient implements ReplicaClient {
   }
 
   /** Remembers where a level-0 file which is part of the replica is. */
-  private rememberFile(minTXID: bigint, maxTXID: bigint, generation: bigint | null): void {
+  private rememberFile(minTXID: bigint, maxTXID: bigint, generation: bigint | null, size: number): void {
     let cache = this.fileGenerations;
     if (cache === undefined) {
       cache = new LRUMapWithDelete(this.fileKeyCacheSize);
       fileKeyCaches.set(this.fileKeyCacheSize, cache);
     }
-    cache.set(this.cacheKey(minTXID, maxTXID), generation);
+    cache.set(this.cacheKey(minTXID, maxTXID), { generation, small: size <= MAX_SMALL_OBJECT_LIMIT });
   }
 
   /**
@@ -560,7 +777,9 @@ export class S3ReplicaClient implements ReplicaClient {
     if (level !== 0) return plain;
     const name = formatFilename(minTXID, maxTXID);
     const known = this.fileGenerations?.get(this.cacheKey(minTXID, maxTXID));
-    if (known !== undefined) return known === null ? plain : this.generationFileKey(minTXID, maxTXID, known);
+    if (known !== undefined) {
+      return known.generation === null ? plain : this.generationFileKey(minTXID, maxTXID, known.generation);
+    }
 
     const prefix = this.levelPrefix(0);
     const res = await this.client.send(
@@ -601,7 +820,7 @@ export class S3ReplicaClient implements ReplicaClient {
         }
       }
     }
-    this.rememberFile(minTXID, maxTXID, chosen.generation);
+    this.rememberFile(minTXID, maxTXID, chosen.generation, chosen.info.size);
     return chosen.key;
   }
 
@@ -872,7 +1091,7 @@ export class S3ReplicaClient implements ReplicaClient {
         for (let i = 0; i < wanted.length; i++) {
           if (!visible[i]) continue;
           const { level, minTXID, maxTXID } = wanted[i].info;
-          if (level === 0) this.rememberFile(minTXID, maxTXID, wanted[i].generation);
+          if (level === 0) this.rememberFile(minTXID, maxTXID, wanted[i].generation, wanted[i].info.size);
           files.push(wanted[i].info);
         }
       }
@@ -1063,7 +1282,8 @@ export class S3ReplicaClient implements ReplicaClient {
       }
       for (let i = 0; i < page.length; i++) {
         if (!visible[i]) continue;
-        if (opts.level === 0) this.rememberFile(page[i].info.minTXID, page[i].info.maxTXID, page[i].generation);
+        const { minTXID, maxTXID, size } = page[i].info;
+        if (opts.level === 0) this.rememberFile(minTXID, maxTXID, page[i].generation, size);
         yield page[i].info;
       }
       token = res.IsTruncated ? (res.NextContinuationToken ?? undefined) : undefined;
@@ -1071,6 +1291,17 @@ export class S3ReplicaClient implements ReplicaClient {
   }
 
   async openLtxFile(opts: OpenLTXFileOptions): Promise<Readable> {
+    const file = await this.readFile(opts);
+    if (!(file instanceof Uint8Array)) return file;
+    return Readable.from(file.length === 0 ? [] : [asBuffer(file)]);
+  }
+
+  async readLtxFile(opts: OpenLTXFileOptions): Promise<Uint8Array> {
+    return readBody(await this.readFile(opts));
+  }
+
+  /** Keep buffered files as bytes and large S3 responses as streams until the caller chooses. */
+  private async readFile(opts: OpenLTXFileOptions): Promise<Readable | Uint8Array> {
     let key = this.fileKey(opts.level, opts.minTXID, opts.maxTXID);
     try {
       key = await this.resolveKey(opts.level, opts.minTXID, opts.maxTXID);
@@ -1078,33 +1309,82 @@ export class S3ReplicaClient implements ReplicaClient {
       throw new LTXError('open', key, opts.level, opts.minTXID, opts.maxTXID, err);
     }
 
-    // A zero offset/size is a full read; no HeadObject round-trip needed.
-    if (opts.offset === 0 && opts.size === 0) {
-      try {
+    try {
+      // A zero offset/size is a full read; no HeadObject round-trip needed.
+      if (opts.offset === 0 && opts.size === 0) {
         const res = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }));
-        return res.Body as Readable;
-      } catch (err) {
-        throw new LTXError('open', key, opts.level, opts.minTXID, opts.maxTXID, err);
+        if (opts.level !== 0) return res.Body as Readable;
+        if (res.ContentLength === undefined) return await expandUnsized(res.Body, this.logger);
+        if (res.ContentLength > MAX_SMALL_OBJECT_LIMIT) return res.Body as Readable;
+        return expandFile(await readBody(res.Body));
       }
-    }
 
+      // A file known to be a small object costs one request
+      const known = opts.level === 0 ? this.fileGenerations?.get(this.cacheKey(opts.minTXID, opts.maxTXID)) : undefined;
+      if (known?.small) {
+        const file = await this.readSmallFile(key);
+        if (file !== null) return filePart(file, opts.offset, opts.size);
+      }
+      return await this.openRange(key, opts);
+    } catch (err) {
+      throw new LTXError('open', key, opts.level, opts.minTXID, opts.maxTXID, err);
+    }
+  }
+
+  /**
+   * The file of a level-0 object of at most {@link MAX_SMALL_OBJECT_LIMIT}
+   * bytes, expanded if it is stored compressed, or `null` for a larger
+   * object. The range keeps a larger object from being downloaded.
+   */
+  private async readSmallFile(key: string): Promise<Uint8Array | null> {
+    const res = await this.client.send(
+      new GetObjectCommand({ Bucket: this.bucket, Key: key, Range: `bytes=0-${MAX_SMALL_OBJECT_LIMIT}` }),
+    );
+    // The answer to the range has one byte more than a small object at most, and is read to its end. A store which
+    // ignored the range answers with the whole object: what is left of a large one is not read.
+    const reader = new BodyReader(res.Body, this.logger);
+    const body = await reader.upTo(MAX_SMALL_OBJECT_LIMIT + 2);
+    if (!reader.ended) reader.close();
+    const size = totalSize(res.ContentRange) ?? res.ContentLength ?? body.length;
+    return size > MAX_SMALL_OBJECT_LIMIT || body.length > MAX_SMALL_OBJECT_LIMIT ? null : expandFile(body);
+  }
+
+  /** Reads a range of a file, which is one of the file and not of the object when it is stored compressed. */
+  private async openRange(key: string, opts: OpenLTXFileOptions): Promise<Readable | Uint8Array> {
     // A range may end past the end of the object, and an open range reads to
     // its end, so no HeadObject round-trip is needed: a range starting past the
     // end fails with 416, and reads nothing.
     const end = opts.size > 0 ? String(opts.offset + opts.size - 1) : '';
+    let res;
     try {
-      const res = await this.client.send(
-        new GetObjectCommand({
-          Bucket: this.bucket,
-          Key: key,
-          Range: `bytes=${opts.offset}-${end}`,
-        }),
+      res = await this.client.send(
+        new GetObjectCommand({ Bucket: this.bucket, Key: key, Range: `bytes=${opts.offset}-${end}` }),
       );
-      return res.Body as Readable;
     } catch (err) {
-      if (isInvalidRange(err)) return Readable.from([]);
-      throw new LTXError('open', key, opts.level, opts.minTXID, opts.maxTXID, err);
+      if (!isInvalidRange(err)) throw err;
+      // Past the end of the object, but not of the file if it is stored compressed
+      const file = opts.level === 0 ? await this.readSmallFile(key) : null;
+      return file === null ? new Uint8Array(0) : filePart(file, opts.offset, opts.size);
     }
+
+    if (opts.level !== 0) return res.Body as Readable;
+    const total = totalSize(res.ContentRange);
+    if (total !== null && total > MAX_SMALL_OBJECT_LIMIT) return res.Body as Readable;
+
+    // A small object, which may be compressed, or one whose size the store did not tell. No more of the range is
+    // read than a small object has: a longer one is the range of a larger object, which is not compressed, and is
+    // passed on as it comes.
+    const reader = new BodyReader(res.Body, this.logger);
+    const range = await reader.upTo(MAX_SMALL_OBJECT_LIMIT + 1);
+    if (range.length > MAX_SMALL_OBJECT_LIMIT) return reader.ended ? range : reader.rest();
+
+    // The object is asked for whole. The range was read to its end first: it does not hold a connection while the
+    // other request waits for one, nor after that request failed.
+    const file = await this.readSmallFile(key);
+    if (file !== null) return filePart(file, opts.offset, opts.size);
+    // A larger object, which is not compressed: the range is the one of the file
+    if (total === null) return range;
+    throw new Error(`object ${key} changed size while it was read`);
   }
 
   /**
@@ -1277,6 +1557,8 @@ export class S3ReplicaClient implements ReplicaClient {
     };
 
     const metadataFor = (timestamp: number): Record<string, string> => {
+      // The name of the file has its generation, and its header its timestamp
+      if (inKey && this.smallUploads) return {};
       const metadata: Record<string, string> = { 'ltx-timestamp': String(timestamp) };
       if (generation !== null) metadata[GenerationMetadataKey] = generation.toString();
       return metadata;
@@ -1332,26 +1614,35 @@ export class S3ReplicaClient implements ReplicaClient {
         acc = [];
         accLen = 0;
       }
-      const buf = uploadId === null ? concatBytes(acc) : null;
+      let buf = uploadId === null ? concatBytes(acc) : null;
+      // Stored compressed only where that makes the object a small one, which it is not already: any other file is
+      // read by ranges. A file above `maxFileSize` is not compressed to find out.
+      const room = this.smallObjectLimit - metadataSize(metadataFor(timestamp));
+      const tried = this.smallUploads && opts.level === 0 && buf !== null;
+      if (tried && buf!.length > room && buf!.length <= this.smallUploadMaxFileSize) {
+        const compressed = compressFile(buf!);
+        if (compressed.length <= room) buf = compressed;
+      }
+      const stored = buf;
 
       // Creates the object: a single PutObject for small objects, otherwise
       // completes the multipart upload.
       const commit = async (condition: WriteCondition): Promise<{ ETag?: string }> => {
-        if (buf !== null) {
+        if (stored !== null) {
           if (this.direct !== null) {
             const headers: Record<string, string> = { 'content-type': 'application/octet-stream' };
             for (const [name, value] of Object.entries(metadataFor(timestamp))) headers[`x-amz-meta-${name}`] = value;
             if ('IfNoneMatch' in condition) headers['if-none-match'] = condition.IfNoneMatch;
             if ('IfMatch' in condition) headers['if-match'] = condition.IfMatch;
-            const sent = await this.direct.put(this.bucket, key, buf, headers, this.logger);
+            const sent = await this.direct.put(this.bucket, key, stored, headers, this.logger);
             if (sent !== null) return sent;
           }
           return this.client.send(
             new PutObjectCommand({
               Bucket: this.bucket,
               Key: key,
-              Body: buf,
-              ContentLength: size,
+              Body: stored,
+              ContentLength: stored.length,
               Metadata: metadataFor(timestamp),
               ...condition,
             }),
@@ -1372,7 +1663,8 @@ export class S3ReplicaClient implements ReplicaClient {
         level: opts.level,
         minTXID: opts.minTXID,
         maxTXID: opts.maxTXID,
-        size,
+        // The size of the object, as a listing reports it: less than the file when it is stored compressed
+        size: stored === null ? size : stored.length,
         createdAt: timestamp,
       };
 
@@ -1386,7 +1678,7 @@ export class S3ReplicaClient implements ReplicaClient {
         // Written again by this generation, the file holds the same transactions: it replaces itself.
         await commit({});
         completed = true;
-        this.rememberFile(opts.minTXID, opts.maxTXID, generation);
+        this.rememberFile(opts.minTXID, opts.maxTXID, generation, info.size);
         if (acknowledge) await this.assertGenerationOf(generation);
         return info;
       }

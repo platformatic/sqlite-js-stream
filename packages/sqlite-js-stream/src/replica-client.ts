@@ -77,6 +77,11 @@ export interface ReplicaClient {
    * extends to the end of the file. Throws if the file does not exist.
    */
   openLtxFile(opts: OpenLTXFileOptions): Promise<Readable>;
+  /**
+   * Optional. Reads the same range as openLtxFile directly into memory.
+   * Backends that already have the bytes can avoid creating a stream.
+   */
+  readLtxFile?(opts: OpenLTXFileOptions): Promise<Uint8Array>;
   /** writeLtxFile writes an LTX file to the replica and returns its metadata. */
   writeLtxFile(
     opts: WriteLTXFileOptions,
@@ -203,16 +208,21 @@ export async function findLtxFiles(
   return out;
 }
 
+/** Reads a whole range into memory. Use openLtxFile to stream large files. */
+export async function readLtxBytes(client: ReplicaClient, opts: OpenLTXFileOptions): Promise<Uint8Array> {
+  if (client.readLtxFile) return client.readLtxFile(opts);
+  return readAll(await client.openLtxFile(opts));
+}
+
 /** FetchLTXHeader reads & returns the LTX header for the given file info. */
 export async function fetchLtxHeader(client: ReplicaClient, info: FileInfo): Promise<Header> {
-  const rc = await client.openLtxFile({
+  const b = await readLtxBytes(client, {
     level: info.level,
     minTXID: info.minTXID,
     maxTXID: info.maxTXID,
     offset: 0,
     size: HeaderSize,
   });
-  const b = await readAll(rc);
   return unmarshalHeader(b);
 }
 
@@ -231,14 +241,13 @@ export async function fetchPageIndexData(client: ReplicaClient, info: FileInfo):
   let offset = info.size - DEFAULT_ESTIMATED_PAGE_INDEX_SIZE;
   if (offset < 0) offset = 0;
 
-  const f = await client.openLtxFile({
+  const b = await readLtxBytes(client, {
     level: info.level,
     minTXID: info.minTXID,
     maxTXID: info.maxTXID,
     offset,
     size: 0,
   });
-  const b = await readAll(f);
 
   if (b.length < TrailerSize + 8) {
     throw new LTXFormatError(`ltx file too short to contain a page index: ${b.length} bytes`);
@@ -250,14 +259,14 @@ export async function fetchPageIndexData(client: ReplicaClient, info: FileInfo):
     return b.subarray(relativeStart);
   }
 
-  const f2 = await client.openLtxFile({
+  // The read went to the end of the file, whose length it tells: `info.size` is less for a file stored compressed
+  return readLtxBytes(client, {
     level: info.level,
     minTXID: info.minTXID,
     maxTXID: info.maxTXID,
-    offset: info.size - TrailerSize - 8 - Number(size),
+    offset: offset + b.length - TrailerSize - 8 - Number(size),
     size: 0,
   });
-  return readAll(f2);
 }
 
 /** FetchPage fetches and decodes a single page frame from an LTX file. */
@@ -269,8 +278,7 @@ export async function fetchPage(
   offset: number,
   size: number,
 ): Promise<DecodedPage> {
-  const f = await client.openLtxFile({ level, minTXID, maxTXID, offset, size });
-  const b = await readAll(f);
+  const b = await readLtxBytes(client, { level, minTXID, maxTXID, offset, size });
   return decodePageData(b);
 }
 

@@ -78,7 +78,7 @@ function putGenerationObject(s3: MemoryS3, generation: bigint, fences: readonly 
 
 // These tests count the requests of files under their plain names, whose generation is asked to the store
 function newClient(s3: MemoryS3, generation: bigint | null = null): S3ReplicaClient {
-  return new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation, generationInKey: false });
+  return new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation, generationInKey: false, smallUploads: false });
 }
 
 function name(info: FileInfo): string {

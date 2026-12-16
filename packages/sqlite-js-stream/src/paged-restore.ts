@@ -26,8 +26,7 @@
 import { open, rm, writeFile } from 'node:fs/promises';
 
 import { ByteReader, decodePageData, parsePageIndex, type FileInfo } from './ltx/index.ts';
-import { fetchLtxHeader, fetchPageIndexData, type ReplicaClient } from './replica-client.ts';
-import { readAll } from './util/stream.ts';
+import { fetchLtxHeader, fetchPageIndexData, readLtxBytes, type ReplicaClient } from './replica-client.ts';
 import type { Logger } from './util/logger.ts';
 import {
   DatabaseError,
@@ -454,14 +453,13 @@ export class PagedRestore {
   /** Reads a run, and fills its pages. */
   private async read(run: Run): Promise<void> {
     const info = this.plan[run.file];
-    const stream = await this.client.openLtxFile({
+    const bytes = await readLtxBytes(this.client, {
       level: info.level,
       minTXID: info.minTXID,
       maxTXID: info.maxTXID,
       offset: run.start,
       size: run.end - run.start,
     });
-    const bytes = await readAll(stream);
     if (bytes.length !== run.end - run.start) {
       throw new LTXFormatError(`short read of ltx file ${info.minTXID}-${info.maxTXID}: ${bytes.length} of ${run.end - run.start} bytes`);
     }

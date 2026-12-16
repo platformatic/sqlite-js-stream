@@ -86,7 +86,7 @@ test('prefix normalization strips leading/trailing slashes', () => {
 });
 
 test('writeLtxFile uploads an object with ltx-timestamp metadata', async () => {
-  const { client, s3 } = makeS3({ bucket: 'b', prefix: 'backup' });
+  const { client, s3 } = makeS3({ bucket: 'b', prefix: 'backup', smallUploads: false });
   const { body, timestamp } = makeLtxBody();
   const info = await client.writeLtxFile(
     { level: 0, minTXID: 1n, maxTXID: 1n },

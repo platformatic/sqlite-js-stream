@@ -220,6 +220,14 @@ const replica = new Replica('/data/app.db', client);
 The `file` scheme is built into the core. Additional schemes (S3, etc.) are
 registered by importing the matching addon (see below).
 
+### Reading LTX files
+
+Use `readLtxBytes(client, options)` when you need a range of an LTX file in
+memory, such as a page or a header. It returns a `Uint8Array`. The S3 client
+can return bytes it already has through the optional `readLtxFile` method.
+For other clients the helper collects the stream from `openLtxFile`. Use
+`openLtxFile` directly to stream a large file.
+
 ### Custom read connection
 
 During sync and snapshot, a replica pins the WAL with a short read-only
@@ -282,7 +290,8 @@ await replica.run({ intervalMs: 1000 });
 Objects are stored as `{prefix}/ltx/{level}/{minTXID}-{maxTXID}.ltx`, the same
 layout as the file backend, so a replica can move between strategies. Creation
 timestamps are preserved as the `ltx-timestamp` object metadata. A fenced
-writer names its level-0 files after its generation, see
+writer names its level-0 files after its generation and uploads them without
+metadata, compressed when they are small, see
 [Fenced writes](#fenced-writes).
 
 > **Testing without AWS:** `S3ReplicaClient` accepts an injected `client`
@@ -379,8 +388,8 @@ directory:
   the same object. It does both, so there is no separate step after the restore.
 - Fenced uploads use `If-None-Match: *` and store their generation in the
   `ltx-generation` metadata. The level-0 files are the exception: they are
-  named after their generation and need no condition, see below. After each
-  upload, the client reads
+  named after their generation and need no condition or metadata, see below.
+  After each upload, the client reads
   `generation.json` and fails if a higher generation is registered. An upload
   that resolves was therefore made before any newer writer registered, and
   every newer writer's restore sees it.
@@ -433,6 +442,18 @@ directory:
   The keys of the level-0 files a client listed or wrote are remembered in an
   LRU cache which the replica clients of the process share:
   `fileKeyCacheSize` is its size, 10,000 files by default.
+- A level-0 file is uploaded in the smallest form the client has: with no
+  metadata when its name has the generation, and compressed (a zlib stream)
+  when that makes the object 172 bytes or less, which S3 answers sooner than a
+  larger one. Only the file of a small transaction of a small database is that
+  small: a file above 4,096 bytes is not compressed to find out. Clients read
+  both forms. The size a write or a listing reports for a file is the one of
+  its object, which is less than the file when it is compressed: read a file
+  to its end with a size of 0.
+  `smallUploads: false` keeps the files as they are written locally, for a
+  bucket which something else reads, and `smallUploads: { limit, maxFileSize }`
+  sets the two sizes: `limit` is the one measured on S3 in us-east-1, and is
+  at most 4,096 bytes.
 
 The file backend does not implement fenced writes.
 
