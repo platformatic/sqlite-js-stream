@@ -279,9 +279,11 @@ const replica = new Replica('/data/app.db', client);
 await replica.run({ intervalMs: 1000 });
 ```
 
-Objects are stored as `{prefix}/ltx/{level}/{minTXID}-{maxTXID}.ltx` — the same
+Objects are stored as `{prefix}/ltx/{level}/{minTXID}-{maxTXID}.ltx`, the same
 layout as the file backend, so a replica can move between strategies. Creation
-timestamps are preserved as the `ltx-timestamp` object metadata.
+timestamps are preserved as the `ltx-timestamp` object metadata. A fenced
+writer names its level-0 files after its generation, see
+[Fenced writes](#fenced-writes).
 
 > **Testing without AWS:** `S3ReplicaClient` accepts an injected `client`
 > implementing `send(command)`. Pass an in-memory fake (see
@@ -376,7 +378,9 @@ directory:
   then reads the replica's latest TXID `T` and records the *fence* `(n, T)` in
   the same object. It does both, so there is no separate step after the restore.
 - Fenced uploads use `If-None-Match: *` and store their generation in the
-  `ltx-generation` metadata. After each upload, the client reads
+  `ltx-generation` metadata. The level-0 files are the exception: they are
+  named after their generation and need no condition, see below. After each
+  upload, the client reads
   `generation.json` and fails if a higher generation is registered. An upload
   that resolves was therefore made before any newer writer registered, and
   every newer writer's restore sees it.
@@ -425,7 +429,7 @@ directory:
   generation which the fences leave visible is the file of the replica. The
   other levels keep the names and the conditional writes above. Clients read
   both names; `generationInKey: false` keeps the plain names for level 0 too,
-  for a bucket which a version before 0.11.0 still reads or writes.
+  for a bucket which 0.10.0 or an earlier version still reads or writes.
   The keys of the level-0 files a client listed or wrote are remembered in an
   LRU cache which the replica clients of the process share:
   `fileKeyCacheSize` is its size, 10,000 files by default.
