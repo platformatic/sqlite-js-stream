@@ -33,8 +33,7 @@
     "src",
     "README.md",
     "LICENSE",
-    "NOTICE",
-    "CHANGELOG.md"
+    "NOTICE"
   ],
   "publishConfig": {
     "access": "public",
