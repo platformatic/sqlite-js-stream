@@ -69,6 +69,7 @@ import {
   type WriteLTXFileOptions,
 } from '@platformatic/sqlite-js-stream';
 
+import { DirectRequests } from './direct.ts';
 import { isConditionalConflict, isNotFound, isPreconditionFailed, readBody } from './util.ts';
 
 /** The strategy identifier reported by {@link S3ReplicaClient.type}. */
@@ -117,6 +118,17 @@ export interface S3ReplicaClientOptions {
   sessionToken?: string;
   /** Inject a preconfigured client. Mostly for tests. */
   client?: S3ClientLike;
+  /**
+   * Whether the two requests of an acknowledged write, the upload of a small
+   * LTX file and the read of the generation object, are sent without the
+   * request stack of the AWS SDK, which costs more CPU than the rest of a
+   * small write. The client, when it is an AWS SDK v3 one, still gives the
+   * endpoint, the region and the credentials, and gets every request which is
+   * not answered as expected: it retries and reports errors as before. The
+   * upload is signed with the SHA-256 of the file, which the store checks, in
+   * place of the SDK's CRC32 checksum. Defaults to true.
+   */
+  directRequests?: boolean;
   /**
    * Fenced-write generation, or `null` (the default) to disable fencing. Set
    * by {@link S3ReplicaClient.registerGeneration}; when set, uploads and
@@ -350,6 +362,8 @@ export class S3ReplicaClient implements ReplicaClient {
   readonly bucket: string;
   readonly prefix: string;
   private client: S3ClientLike;
+  /** The requests of a write which do not go through the SDK, if any. */
+  private direct: DirectRequests | null;
   private logger: Logger = noopLogger;
   private generation: bigint | null;
   /** The higher generation that superseded this client, once observed. */
@@ -369,6 +383,7 @@ export class S3ReplicaClient implements ReplicaClient {
     this.prefix = normalizePrefix(opts.prefix ?? '');
     this.generation = opts.generation ?? null;
     this.client = createClient(opts);
+    this.direct = opts.directRequests === false ? null : DirectRequests.for(this.client);
   }
 
   type(): string {
@@ -434,7 +449,9 @@ export class S3ReplicaClient implements ReplicaClient {
   private async readGenerationObject(): Promise<{ state: GenerationState; etag: string } | null> {
     let res;
     try {
-      res = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: this.generationKey() }));
+      res =
+        (await this.direct?.get(this.bucket, this.generationKey(), this.logger)) ??
+        (await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: this.generationKey() })));
     } catch (err) {
       if (isNotFound(err)) return null;
       throw err;
@@ -1125,8 +1142,16 @@ export class S3ReplicaClient implements ReplicaClient {
 
       // Creates the object: a single PutObject for small objects, otherwise
       // completes the multipart upload.
-      const commit = (condition: WriteCondition): Promise<{ ETag?: string }> => {
+      const commit = async (condition: WriteCondition): Promise<{ ETag?: string }> => {
         if (buf !== null) {
+          if (this.direct !== null) {
+            const headers: Record<string, string> = { 'content-type': 'application/octet-stream' };
+            for (const [name, value] of Object.entries(metadataFor(timestamp))) headers[`x-amz-meta-${name}`] = value;
+            if ('IfNoneMatch' in condition) headers['if-none-match'] = condition.IfNoneMatch;
+            if ('IfMatch' in condition) headers['if-match'] = condition.IfMatch;
+            const sent = await this.direct.put(this.bucket, key, buf, headers, this.logger);
+            if (sent !== null) return sent;
+          }
           return this.client.send(
             new PutObjectCommand({
               Bucket: this.bucket,

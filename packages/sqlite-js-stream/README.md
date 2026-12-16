@@ -392,6 +392,12 @@ directory:
   `ErrReplicaChanging` (`ERR_REPLICA_CHANGING`) rather than return files a new
   fence may hide: retry the call. `follow()` retries at its next poll.
 - `deleteAll()` keeps `generation.json`, so a superseded writer stays fenced.
+- An acknowledged write is two requests, the upload and the read of
+  `generation.json`. Both are signed and sent without the request stack of the
+  AWS SDK, whose client still gives the endpoint, the region and the
+  credentials, and sends again any request which was not answered as expected.
+  `directRequests: false` in the options of the client leaves every request to
+  the SDK.
 
 The file backend does not implement fenced writes.
 
