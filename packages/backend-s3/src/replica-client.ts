@@ -348,7 +348,7 @@ function asBuffer(bytes: Uint8Array): Buffer {
  * bytes tell whether it is compressed. A file which is not is passed on as
  * it comes, without being held in memory.
  */
-async function expandUnsized(body: unknown): Promise<Readable | Uint8Array> {
+async function expandUnsized(body: unknown, logger: Logger): Promise<Readable | Uint8Array> {
   if (body instanceof Uint8Array) return expandFile(body);
 
   const chunks = (body as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
@@ -371,15 +371,18 @@ async function expandUnsized(body: unknown): Promise<Readable | Uint8Array> {
   if (isCompressed(head)) return expandFile(await readUpTo(Infinity));
 
   const rest = async function* (): AsyncGenerator<Uint8Array> {
-    try {
-      yield head;
-      for (let next = await chunks.next(); !next.done; next = await chunks.next()) yield next.value;
-    } finally {
-      // The reader may stop before the end: the body is then closed with it
-      await chunks.return?.();
-    }
+    yield head;
+    for (let next = await chunks.next(); !next.done; next = await chunks.next()) yield next.value;
   };
-  return Readable.from(rest());
+  const stream = Readable.from(rest());
+  // The reader may stop before the end, or before it reads anything, when the generator has not started and cannot
+  // close the body itself: the body is closed with the stream, and its connection is free again
+  stream.once('close', () => {
+    const source = body as { destroy?: () => void };
+    if (typeof source.destroy === 'function') source.destroy();
+    else chunks.return?.().catch((err: unknown) => logger.debug('cannot close the body of an object', { err }));
+  });
+  return stream;
 }
 
 /** A zero size reads to the end of the expanded file. */
@@ -1253,7 +1256,7 @@ export class S3ReplicaClient implements ReplicaClient {
       if (opts.offset === 0 && opts.size === 0) {
         const res = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }));
         if (opts.level !== 0) return res.Body as Readable;
-        if (res.ContentLength === undefined) return await expandUnsized(res.Body);
+        if (res.ContentLength === undefined) return await expandUnsized(res.Body, this.logger);
         if (res.ContentLength > MAX_SMALL_OBJECT_LIMIT) return res.Body as Readable;
         return expandFile(await readBody(res.Body));
       }
@@ -1306,15 +1309,15 @@ export class S3ReplicaClient implements ReplicaClient {
     const total = totalSize(res.ContentRange);
     if (total !== null && total > MAX_SMALL_OBJECT_LIMIT) return res.Body as Readable;
 
-    // A small object, which may be compressed, or one whose size the store did not tell: it is asked for whole
+    // A small object, which may be compressed, or one whose size the store did not tell: it is asked for whole.
+    // The range which was answered is read first, so that it does not hold a connection while the other request
+    // waits for one, nor after that request failed.
+    const range = await readBody(res.Body);
     const file = await this.readSmallFile(key);
-    if (file === null) {
-      if (total === null) return res.Body as Readable;
-      throw new Error(`object ${key} changed size while it was read`);
-    }
-    // The range which was answered is not needed: it is read to its end, which frees its connection
-    await readBody(res.Body);
-    return filePart(file, opts.offset, opts.size);
+    if (file !== null) return filePart(file, opts.offset, opts.size);
+    // A larger object, which is not compressed: the range is the one of the file
+    if (total === null) return range;
+    throw new Error(`object ${key} changed size while it was read`);
   }
 
   /**

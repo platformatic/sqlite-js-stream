@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { buffer } from 'node:stream/consumers';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -349,18 +350,40 @@ test('the size of a file is the one of its object, when it is written, listed an
   }
 });
 
-test('a store which does not tell the size of an object has its files read all the same', async () => {
-  // An injected client, or a store which is not S3, may leave Content-Length and Content-Range out
-  class Unsized extends MemoryS3 {
-    async send(command: unknown): Promise<any> {
-      const res = await super.send(command);
-      if (command instanceof GetObjectCommand) {
-        delete res.ContentLength;
-        delete res.ContentRange;
-      }
-      return res;
+/**
+ * A store which leaves Content-Length and Content-Range out, as an injected client or a store which is not S3 may.
+ * It counts the bodies it answered with which are neither read to their end nor closed: each holds a connection.
+ */
+class Unsized extends MemoryS3 {
+  open = 0;
+  /** The most bodies which were open when another object was asked for. */
+  openAtSend = 0;
+  /** Fails the requests for an object it returns true for. */
+  fail: ((command: GetObjectCommand) => boolean) | null = null;
+
+  async send(command: unknown): Promise<any> {
+    if (command instanceof GetObjectCommand) {
+      this.openAtSend = Math.max(this.openAtSend, this.open);
+      if (this.fail?.(command)) throw new Error('the request failed');
     }
+    const res = await super.send(command);
+    if (command instanceof GetObjectCommand) {
+      delete res.ContentLength;
+      delete res.ContentRange;
+      this.open++;
+      let released = false;
+      const release = (): void => {
+        if (!released) this.open--;
+        released = true;
+      };
+      res.Body.once('end', release);
+      res.Body.once('close', release);
+    }
+    return res;
   }
+}
+
+test('a store which does not tell the size of an object has its files read all the same', async () => {
   const s3 = new Unsized();
   const client = (generation: bigint | null): S3ReplicaClient =>
     new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation });
@@ -392,6 +415,35 @@ test('a store which does not tell the size of an object has its files read all t
   assert.equal(Buffer.from((await chunks.next()).value).subarray(0, 4).toString(), 'LTX1');
   await chunks.return!();
   assert.ok(stream.destroyed);
+  assert.equal(s3.open, 0);
+
+  // No body was open while another object was asked for: with a pool of connections, each would wait for the other
+  assert.equal(s3.openAtSend, 0);
+});
+
+test('a read leaves no body open when it fails, or when its stream is destroyed before it is read', async () => {
+  const s3 = new Unsized();
+  const client = (generation: bigint | null): S3ReplicaClient =>
+    new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation });
+  const writer = client(null);
+  await writer.registerGeneration(1n);
+  const body = Buffer.from(makeBody(1n, randomBytes(3 * MAX_SMALL_OBJECT_LIMIT)));
+  await write(writer, 1n, body);
+  const file = { level: 0, minTXID: 1n, maxTXID: 1n };
+
+  // The range is answered, then the request which looks for a small object fails
+  s3.fail = (command) => command.input.Range === `bytes=0-${MAX_SMALL_OBJECT_LIMIT}`;
+  await assert.rejects(writer.openLtxFile({ ...file, offset: 110, size: 40 }), /the request failed/);
+  assert.equal(s3.open, 0);
+  s3.fail = null;
+
+  // A plain file is passed on as a stream, which its reader may never read: compaction closes the files it opened
+  // when it cannot open the next one
+  const stream = await writer.openLtxFile({ ...file, offset: 0, size: 0 });
+  assert.equal(s3.open, 1);
+  stream.destroy();
+  await once(stream, 'close');
+  assert.equal(s3.open, 0);
 });
 
 test('smallUploads.maxFileSize must be a positive integer', () => {
