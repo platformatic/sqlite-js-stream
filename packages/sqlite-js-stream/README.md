@@ -282,7 +282,8 @@ await replica.run({ intervalMs: 1000 });
 Objects are stored as `{prefix}/ltx/{level}/{minTXID}-{maxTXID}.ltx`, the same
 layout as the file backend, so a replica can move between strategies. Creation
 timestamps are preserved as the `ltx-timestamp` object metadata. A fenced
-writer names its level-0 files after its generation, see
+writer names its level-0 files after its generation and uploads them without
+metadata, compressed when they are small, see
 [Fenced writes](#fenced-writes).
 
 > **Testing without AWS:** `S3ReplicaClient` accepts an injected `client`
@@ -379,8 +380,8 @@ directory:
   the same object. It does both, so there is no separate step after the restore.
 - Fenced uploads use `If-None-Match: *` and store their generation in the
   `ltx-generation` metadata. The level-0 files are the exception: they are
-  named after their generation and need no condition, see below. After each
-  upload, the client reads
+  named after their generation and need no condition or metadata, see below.
+  After each upload, the client reads
   `generation.json` and fails if a higher generation is registered. An upload
   that resolves was therefore made before any newer writer registered, and
   every newer writer's restore sees it.
