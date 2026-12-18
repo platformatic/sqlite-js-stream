@@ -7,12 +7,6 @@
  */
 
 import {
-  DeleteObjectCommand,
-  GetObjectCommand,
-  PutObjectCommand,
-} from '@aws-sdk/client-s3';
-
-import {
   DefaultLeasePath,
   DefaultLeaseTTL,
   ErrLeaseNotHeld,
@@ -62,15 +56,13 @@ export class S3Leaser implements Leaser {
     );
 
     try {
-      await this.client.send(
-        new PutObjectCommand({
-          Bucket: this.bucket,
-          Key: this.key,
-          Body: data,
-          ContentType: 'application/json',
-          ...(existing === null ? { IfNoneMatch: '*' } : { IfMatch: existing.etag ?? '' }),
-        }),
-      );
+      await this.client.putObject({
+        Bucket: this.bucket,
+        Key: this.key,
+        Body: data,
+        ContentType: 'application/json',
+        ...(existing === null ? { IfNoneMatch: '*' } : { IfMatch: existing.etag ?? '' }),
+      });
     } catch (err) {
       if (isPreconditionFailed(err)) {
         const current = await this.readLease();
@@ -93,15 +85,13 @@ export class S3Leaser implements Leaser {
       }),
     );
     try {
-      await this.client.send(
-        new PutObjectCommand({
-          Bucket: this.bucket,
-          Key: this.key,
-          Body: data,
-          ContentType: 'application/json',
-          IfMatch: lease.etag,
-        }),
-      );
+      await this.client.putObject({
+        Bucket: this.bucket,
+        Key: this.key,
+        Body: data,
+        ContentType: 'application/json',
+        IfMatch: lease.etag,
+      });
     } catch (err) {
       if (isPreconditionFailed(err)) throw new ErrLeaseNotHeld();
       throw err;
@@ -112,13 +102,11 @@ export class S3Leaser implements Leaser {
   async releaseLease(lease: Lease): Promise<void> {
     if (lease.etag == null) throw new ErrLeaseNotHeld();
     try {
-      await this.client.send(
-        new DeleteObjectCommand({
-          Bucket: this.bucket,
-          Key: this.key,
-          IfMatch: lease.etag,
-        }),
-      );
+      await this.client.deleteObject({
+        Bucket: this.bucket,
+        Key: this.key,
+        IfMatch: lease.etag,
+      });
     } catch (err) {
       if (isNotFound(err)) return; // already released
       if (isPreconditionFailed(err)) throw new ErrLeaseNotHeld();
@@ -128,9 +116,7 @@ export class S3Leaser implements Leaser {
 
   private async readLease(): Promise<Lease | null> {
     try {
-      const res = await this.client.send(
-        new GetObjectCommand({ Bucket: this.bucket, Key: this.key }),
-      );
+      const res = await this.client.getObject({ Bucket: this.bucket, Key: this.key });
       const data = await readBody(res.Body);
       const parsed = JSON.parse(new TextDecoder().decode(data)) as {
         generation?: number;

@@ -1,18 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buffer } from 'node:stream/consumers';
-import {
-  DeleteObjectsCommand,
-  GetObjectCommand,
-  HeadObjectCommand,
-  ListObjectsV2Command,
-  PutObjectCommand,
-} from '@aws-sdk/client-s3';
 
 import { ErrGenerationSuperseded, marshalHeader, type FileInfo, type Header } from '@platformatic/sqlite-js-stream';
 
 import { GenerationObjectName, S3ReplicaClient } from '../src/index.ts';
-import { MemoryS3 } from './helpers/memory-s3.ts';
+import { MemoryS3, type S3Request } from './helpers/memory-s3.ts';
 
 function makeBody(txID: bigint, mark: number): Uint8Array {
   const hdr: Header = {
@@ -72,10 +65,10 @@ function generationKey(txid: bigint, generation: bigint): string {
 function setup(): {
   s3: MemoryS3;
   client: (generation: bigint | null, generationInKey?: boolean) => S3ReplicaClient;
-  sent: () => unknown[];
+  sent: () => S3Request[];
 } {
   const s3 = new MemoryS3();
-  let commands: unknown[] = [];
+  let commands: S3Request[] = [];
   s3.onSend = (command) => {
     commands.push(command);
   };
@@ -91,10 +84,10 @@ function setup(): {
   };
 }
 
-function count(commands: unknown[], type: abstract new (...args: never[]) => unknown): number {
+function count(commands: S3Request[], operation: S3Request['operation']): number {
   let n = 0;
   for (const command of commands) {
-    if (command instanceof type) n++;
+    if (command.operation === operation) n++;
   }
   return n;
 }
@@ -116,11 +109,11 @@ test('a level-0 file is written under a key with its generation, with no conditi
   const commands = sent();
   assert.equal(commands.length, 2);
   const put = commands[0];
-  assert.ok(put instanceof PutObjectCommand);
+  assert.equal(put.operation, 'putObject');
   assert.equal(put.input.IfNoneMatch, undefined);
   assert.equal(put.input.IfMatch, undefined);
   const get = commands[1];
-  assert.ok(get instanceof GetObjectCommand);
+  assert.equal(get.operation, 'getObject');
   assert.equal(get.input.Key, `db/${GenerationObjectName}`);
 });
 
@@ -144,7 +137,7 @@ test('the files of the other levels keep their names and their conditional write
 
   assert.equal(s3.objects.get(plainKey(1n, 1))?.metadata['ltx-generation'], '3');
   const put = sent()[0];
-  assert.ok(put instanceof PutObjectCommand);
+  assert.equal(put.operation, 'putObject');
   assert.equal(put.input.IfNoneMatch, '*');
 });
 
@@ -213,7 +206,7 @@ test('a listing reads the generation of a file from its name, without a HeadObje
   assert.deepEqual(await listed(reader), [1n, 2n, 3n]);
   assert.equal(await reader.maxTXID(), 3n);
   assert.equal((await reader.ltxFilesAbove({ after: 1n, useMetadata: false })).length, 2);
-  assert.equal(count(sent(), HeadObjectCommand), 0);
+  assert.equal(count(sent(), 'headObject'), 0);
 });
 
 test('plain names and names with a generation live in one replica', async () => {
@@ -244,7 +237,7 @@ test('plain names and names with a generation live in one replica', async () => 
   await mark(cold, 2n);
   const again = sent();
   assert.equal(again.length, 1);
-  assert.ok(again[0] instanceof GetObjectCommand);
+  assert.equal(again[0].operation, 'getObject');
 });
 
 test('deleteLtxFiles deletes the file which is part of the replica, wherever it is', async () => {
@@ -263,7 +256,7 @@ test('deleteLtxFiles deletes the file which is part of the replica, wherever it 
   await writer.deleteLtxFiles(infos);
 
   // The files were just listed: no request looks for them.
-  assert.equal(count(sent(), ListObjectsV2Command), 0);
+  assert.equal(count(sent(), 'listObjectsV2'), 0);
   assert.equal(s3.objects.has(generationKey(1n, 1n)), false);
   assert.equal(s3.objects.has(generationKey(2n, 2n)), false);
   // The file of the superseded writer was never part of the replica: it is left, as a hidden file always was.
@@ -277,8 +270,8 @@ test('deleteLtxFiles deletes the file which is part of the replica, wherever it 
   sent();
   await cold.deleteLtxFiles([{ level: 0, minTXID: 3n, maxTXID: 3n, size: 0, createdAt: 0 }]);
   const commands = sent();
-  assert.equal(count(commands, ListObjectsV2Command), 1);
-  assert.equal(count(commands, DeleteObjectsCommand), 1);
+  assert.equal(count(commands, 'listObjectsV2'), 1);
+  assert.equal(count(commands, 'deleteObjects'), 1);
   assert.equal(s3.objects.has(generationKey(3n, 2n)), false);
 });
 
@@ -300,7 +293,7 @@ test('the keys of the level-0 files are remembered in one cache, least recently 
   const s3 = new MemoryS3();
   let lists = 0;
   s3.onSend = (command) => {
-    if (command instanceof ListObjectsV2Command) lists++;
+    if (command.operation === 'listObjectsV2') lists++;
   };
   const client = (): S3ReplicaClient =>
     new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 1n, fileKeyCacheSize: 2 });

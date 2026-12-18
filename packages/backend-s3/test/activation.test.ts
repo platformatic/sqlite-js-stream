@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { S3Client } from '@platformatic/fast-s3';
 
 import {
   ErrGenerationSuperseded,
@@ -19,7 +19,7 @@ import {
 } from '@platformatic/sqlite-js-stream';
 
 import { GenerationObjectName, S3ReplicaClient, isFenced, type GenerationFence, type S3ClientLike } from '../src/index.ts';
-import { MemoryS3 } from './helpers/memory-s3.ts';
+import { MemoryS3, observed } from './helpers/memory-s3.ts';
 import { createWALDB } from './helpers/db.ts';
 
 const levels: number[] = [];
@@ -111,9 +111,9 @@ interface Counts {
 function count(s3: MemoryS3): Counts {
   const counts = { fences: 0, lists: 0, heads: 0 };
   s3.onSend = (command) => {
-    if (command instanceof GetObjectCommand && command.input.Key === `db/${GenerationObjectName}`) counts.fences++;
-    if (command instanceof ListObjectsV2Command) counts.lists++;
-    if (command instanceof HeadObjectCommand) counts.heads++;
+    if (command.operation === 'getObject' && command.input.Key === `db/${GenerationObjectName}`) counts.fences++;
+    if (command.operation === 'listObjectsV2') counts.lists++;
+    if (command.operation === 'headObject') counts.heads++;
   };
   return counts;
 }
@@ -441,7 +441,7 @@ test('registerGeneration returns no position when the same generation records it
   const client = newClient(s3, 2n);
   let done = false;
   s3.onSend = async (command) => {
-    if (done || !(command instanceof ListObjectsV2Command)) return;
+    if (done || command.operation !== 'listObjectsV2') return;
     done = true;
     // Another registration of generation 2 completes, and a file is written under it
     const twin = newClient(s3, 2n);
@@ -464,7 +464,7 @@ test('registerGeneration fails when a higher generation registers during the sca
   const client = newClient(s3, 2n);
   let done = false;
   s3.onSend = async (command) => {
-    if (done || !(command instanceof ListObjectsV2Command)) return;
+    if (done || command.operation !== 'listObjectsV2') return;
     done = true;
     await newClient(s3, 3n).registerGeneration(3n);
   };
@@ -486,7 +486,7 @@ test('the position of a registration leaves out an upload of the former owner wh
   const client = newClient(s3, 2n);
   // Lands once the levels are listed, while the generation of the latest file is asked for
   s3.onSend = (command) => {
-    if (command instanceof HeadObjectCommand) put(s3, 0, 2n, 2n, 1n);
+    if (command.operation === 'headObject') put(s3, 0, 2n, 2n, 1n);
   };
   assert.equal(await client.registerGeneration(2n), 1n);
   s3.onSend = null;
@@ -506,7 +506,7 @@ test('the position of a registration leaves out an upload of the former owner wh
 function supersedeDuringListing(s3: MemoryS3, level: number, minTXID: bigint, maxTXID: bigint): void {
   let done = false;
   s3.onSend = async (command) => {
-    if (done || !(command instanceof ListObjectsV2Command) || command.input.Prefix !== 'db/ltx/') return;
+    if (done || command.operation !== 'listObjectsV2' || command.input.Prefix !== 'db/ltx/') return;
     done = true;
     await newClient(s3, 2n).registerGeneration(2n);
     put(s3, level, minTXID, maxTXID, 1n);
@@ -533,8 +533,8 @@ test('ltxFilesAbove leaves out a file which a fence recorded during the listing 
 function keepSuperseding(s3: MemoryS3, counts: { fences: number; lists: number }): void {
   let generation = 1n;
   s3.onSend = (command) => {
-    if (command instanceof GetObjectCommand && command.input.Key === `db/${GenerationObjectName}`) counts.fences++;
-    if (!(command instanceof ListObjectsV2Command)) return;
+    if (command.operation === 'getObject' && command.input.Key === `db/${GenerationObjectName}`) counts.fences++;
+    if (command.operation !== 'listObjectsV2') return;
     counts.lists++;
     generation++;
     putGenerationObject(s3, generation, [{ generation, txid: 1n }]);
@@ -589,7 +589,7 @@ test('a restore plan and a follow poll fail, to be retried, when the generation 
   // The fences of generation 0 hide nothing: only the generation object changes, during every listing
   let flip = false;
   s3.onSend = (command) => {
-    if (!(command instanceof ListObjectsV2Command) || command.input.Prefix !== 'db/ltx/') return;
+    if (command.operation !== 'listObjectsV2' || command.input.Prefix !== 'db/ltx/') return;
     flip = !flip;
     putGenerationObject(s3, 1n, flip ? [{ generation: 0n, txid: 0n }, { generation: 1n, txid: 0n }] : [{ generation: 1n, txid: 0n }]);
   };
@@ -610,7 +610,7 @@ test('follow retries while the generation object keeps changing, and skips nothi
   // The generation object changes during the first 12 listings of all the levels: the initial restore, then polls
   let listings = 0;
   s3.onSend = (command) => {
-    if (!(command instanceof ListObjectsV2Command) || command.input.Prefix !== 'db/ltx/') return;
+    if (command.operation !== 'listObjectsV2' || command.input.Prefix !== 'db/ltx/') return;
     listings++;
     if (listings > 12) return;
     const fences: GenerationFence[] = [{ generation: 1n, txid: 0n }];
@@ -710,7 +710,7 @@ test('the plan of the latest restore leaves out a file which a fence recorded du
   // A new owner registers (fence at TXID 4) while the levels are listed, then an upload of the old one lands
   let done = false;
   s3.onSend = async (command) => {
-    if (done || !(command instanceof ListObjectsV2Command) || command.input.Prefix !== 'db/ltx/') return;
+    if (done || command.operation !== 'listObjectsV2' || command.input.Prefix !== 'db/ltx/') return;
     done = true;
     await newClient(s3, 2n).registerGeneration(2n);
     put(s3, 0, 5n, 5n, 1n);
@@ -740,7 +740,7 @@ test('a follow poll lists once, and leaves out a file which a fence recorded dur
   // A new owner registers (fence at TXID 5) during a poll, then an upload of the old one lands
   let done = false;
   s3.onSend = async (command) => {
-    if (done || !(command instanceof ListObjectsV2Command) || command.input.Prefix !== 'db/ltx/') return;
+    if (done || command.operation !== 'listObjectsV2' || command.input.Prefix !== 'db/ltx/') return;
     done = true;
     await newClient(s3, 2n).registerGeneration(2n);
     put(s3, 0, 6n, 6n, 1n);
@@ -825,17 +825,14 @@ test('a real store: the position and the listing of more than a page of files', 
   const prefix = `activation/${process.pid}-${Date.now().toString(36)}`;
   t.after(async () => {
     await S3ReplicaClient.deletePrefix({ bucket, prefix, client: real });
-    real.destroy();
+    await real.close();
   });
   const counts = { fences: 0, lists: 0, heads: 0 };
-  const counting: S3ClientLike = {
-    send(command) {
-      if (command instanceof GetObjectCommand && command.input.Key === `${prefix}/${GenerationObjectName}`) counts.fences++;
-      if (command instanceof ListObjectsV2Command) counts.lists++;
-      if (command instanceof HeadObjectCommand) counts.heads++;
-      return real.send(command);
-    },
-  };
+  const counting: S3ClientLike = observed(real, (command) => {
+    if (command.operation === 'getObject' && command.input.Key === `${prefix}/${GenerationObjectName}`) counts.fences++;
+    if (command.operation === 'listObjectsV2') counts.lists++;
+    if (command.operation === 'headObject') counts.heads++;
+  });
   const reset = (): void => {
     counts.fences = 0;
     counts.lists = 0;
@@ -847,14 +844,12 @@ test('a real store: the position and the listing of more than a page of files', 
   assert.equal(await owner.registerGeneration(1n), 0n);
   // 1100 files of the owner at level 0, 32 uploads at a time, then a snapshot of the first 1090
   const upload = async (level: number, minTXID: bigint, maxTXID: bigint, generation: bigint): Promise<void> => {
-    await real.send(
-      new PutObjectCommand({
-        Bucket: bucket,
-        Key: `${prefix}/ltx/${level}/${formatFilename(minTXID, maxTXID)}`,
-        Body: makeBody(minTXID, maxTXID),
-        Metadata: { 'ltx-generation': generation.toString() },
-      }),
-    );
+    await real.putObject({
+      Bucket: bucket,
+      Key: `${prefix}/ltx/${level}/${formatFilename(minTXID, maxTXID)}`,
+      Body: makeBody(minTXID, maxTXID),
+      Metadata: { 'ltx-generation': generation.toString() },
+    });
   };
   let next = 1n;
   const worker = async (): Promise<void> => {

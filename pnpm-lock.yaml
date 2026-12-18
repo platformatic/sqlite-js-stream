@@ -216,9 +216,9 @@ importers:
 
   packages/backend-s3:
     dependencies:
-      '@aws-sdk/client-s3':
-        specifier: ^3.1135.0
-        version: 3.1192.0
+      '@platformatic/fast-s3':
+        specifier: ^0.2.0
+        version: 0.2.0
       '@platformatic/sqlite-js-stream':
         specifier: workspace:*
         version: link:../sqlite-js-stream
@@ -266,14 +266,6 @@ importers:
 
 packages:
 
-  '@aws-sdk/checksums@3.1002.11':
-    resolution: {integrity: sha512-PjlMJAIo3ylXrEufxSI2JYc3vUFGdSO8OvH24yNX3vdp6Mo3qk0ESNDukwqTjaMqDH9l1IfLhOLiE7w/2J5ffQ==}
-    engines: {node: '>=20.0.0'}
-
-  '@aws-sdk/client-s3@3.1192.0':
-    resolution: {integrity: sha512-G2JS1gbHsZf3xO/NzH3SN6Aza8IJpj+SrCJD/zFnQBJ7s1csJWEk5cCDFJMjGcbFGBrsDb7cJydxP1Wu6mlOPA==}
-    engines: {node: '>=20.0.0'}
-
   '@aws-sdk/core@3.982.1':
     resolution: {integrity: sha512-VRErlFIYMZwANdDCKQFfcanyxkBvHU4D0j5A9OpZdki6+vt/7GeO0hSiOT2uWAWwBEckx2s+dFNuYXwXkCw2+A==}
     engines: {node: '>=20.0.0'}
@@ -308,10 +300,6 @@ packages:
 
   '@aws-sdk/credential-provider-web-identity@3.973.1':
     resolution: {integrity: sha512-Y2SEOibYCSgwteLE6vAZFF/wQR0RU3xRoeQcY7i5oA2A2NzK4h0V00t3v88nlO1R/SERvoCDLwhwfSNrKOemDQ==}
-    engines: {node: '>=20.0.0'}
-
-  '@aws-sdk/middleware-sdk-s3@3.972.97':
-    resolution: {integrity: sha512-HgYvkhsVB5TaDFWGNswMpARjga38y6Ucg73k5ElVu9htX39ZjB89g1l4P/kfTGFHOb2OoBvo8X5bFey2TiCCoA==}
     engines: {node: '>=20.0.0'}
 
   '@aws-sdk/nested-clients@3.998.9':
@@ -963,6 +951,10 @@ packages:
   '@octokit/types@18.0.0':
     resolution: {integrity: sha512-l6bAF43PNxkJp6g+W4PjoUSSkxHomXw2nOum5CTftJz1NlV3vu93NImgOYtLf6CbBUb5j+fiuzW0PPQ5JTSvZA==}
 
+  '@platformatic/fast-s3@0.2.0':
+    resolution: {integrity: sha512-Vqw8LAdhnnaf/dFb5fN6/5dFDQnmDaEqm991Txxj05RzdQshhkneMOWylrqdgGaMYrgPjooRiWU45b+uZ3HKRw==}
+    engines: {node: '>=22.19.0'}
+
   '@smithy/core@3.43.1':
     resolution: {integrity: sha512-+nMffLRXiUz+LBS4GpzNJs77RsxPdrLIy7YP02+egIDg7Xjqxi8DcVmkeINg58Ew0yvD5VFdLuX3vx0R6IE8UA==}
     engines: {node: '>=18.0.0'}
@@ -1598,28 +1590,6 @@ packages:
 
 snapshots:
 
-  '@aws-sdk/checksums@3.1002.11':
-    dependencies:
-      '@aws-sdk/core': 3.982.1
-      '@aws-sdk/types': 3.975.2
-      '@smithy/core': 3.43.1
-      '@smithy/types': 4.21.0
-      tslib: 2.9.1
-
-  '@aws-sdk/client-s3@3.1192.0':
-    dependencies:
-      '@aws-sdk/checksums': 3.1002.11
-      '@aws-sdk/core': 3.982.1
-      '@aws-sdk/credential-provider-node': 3.973.1
-      '@aws-sdk/middleware-sdk-s3': 3.972.97
-      '@aws-sdk/signature-v4-multi-region': 3.996.53
-      '@aws-sdk/types': 3.975.2
-      '@smithy/core': 3.43.1
-      '@smithy/fetch-http-handler': 5.8.1
-      '@smithy/node-http-handler': 4.14.2
-      '@smithy/types': 4.21.0
-      tslib: 2.9.1
-
   '@aws-sdk/core@3.982.1':
     dependencies:
       '@aws-sdk/types': 3.975.2
@@ -1711,15 +1681,6 @@ snapshots:
     dependencies:
       '@aws-sdk/core': 3.982.1
       '@aws-sdk/nested-clients': 3.998.9
-      '@aws-sdk/types': 3.975.2
-      '@smithy/core': 3.43.1
-      '@smithy/types': 4.21.0
-      tslib: 2.9.1
-
-  '@aws-sdk/middleware-sdk-s3@3.972.97':
-    dependencies:
-      '@aws-sdk/core': 3.982.1
-      '@aws-sdk/signature-v4-multi-region': 3.996.53
       '@aws-sdk/types': 3.975.2
       '@smithy/core': 3.43.1
       '@smithy/types': 4.21.0
@@ -2285,6 +2246,11 @@ snapshots:
   '@octokit/types@18.0.0':
     dependencies:
       '@octokit/openapi-types': 29.0.1
+
+  '@platformatic/fast-s3@0.2.0':
+    dependencies:
+      '@aws-sdk/credential-provider-node': 3.973.1
+      undici: 8.14.1
 
   '@smithy/core@3.43.1':
     dependencies:

@@ -294,8 +294,28 @@ writer names its level-0 files after its generation and uploads them without
 metadata, compressed when they are small, see
 [Fenced writes](#fenced-writes).
 
-> **Testing without AWS:** `S3ReplicaClient` accepts an injected `client`
-> implementing `send(command)`. Pass an in-memory fake (see
+The requests are sent with
+[`@platformatic/fast-s3`](https://github.com/platformatic/fast-s3). The region
+and the credentials are found as with the AWS SDK: from the options, from the
+environment, from the shared config files, then from the default credentials
+chain. For anything else the store needs (`forcePathStyle`, a proxy, other
+retries or timeouts), make the client yourself and pass it as `client`. One
+client can serve all the replica clients of a process, and you close it:
+
+```ts
+import { S3Client } from '@platformatic/fast-s3';
+
+const store = new S3Client({ endpoint: 'http://localhost:9000', forcePathStyle: true });
+const s3 = new S3ReplicaClient({ bucket: 'my-bucket', prefix: 'backup', client: store });
+```
+
+The replica clients made without a `client` share their connections, at most
+128 to a store. An `S3Client` of `@aws-sdk/client-s3` is not accepted as
+`client`: it sends commands, where the replica client calls a method for each
+operation (`getObject`, `putObject`, ...).
+
+> **Testing without AWS:** `S3ReplicaClient` accepts as `client` any object
+> with the methods of the operations it uses. Pass an in-memory fake (see
 > `../backend-s3/test/helpers/memory-s3.ts`) to exercise the addon without
 > network access.
 
@@ -423,14 +443,8 @@ directory:
   fence may hide: retry the call. `follow()` retries at its next poll.
 - `deleteAll()` keeps `generation.json`, so a superseded writer stays fenced.
 - An acknowledged write is two requests, the upload and the read of
-  `generation.json`. Both are signed and sent without the request stack of the
-  AWS SDK, whose client still gives the endpoint, the region and the
-  credentials, and sends again any request which was not answered as expected.
-  They are sent with undici, on an `Agent` of 50 connections to a store which
-  the clients of the process share. `directRequests` in the options of the
-  client takes a `dispatcher` of the caller in its place, and the `pause` in
-  milliseconds after a request the SDK had to send again (30,000).
-  `directRequests: false` leaves every request to the SDK.
+  `generation.json`, sent as every other request with the fast-s3 client of
+  the replica client.
 - A fenced client names its level-0 files
   `{minTXID}-{maxTXID}.g{generation}.ltx`. No two generations write the same
   key, so these uploads carry no condition, and listings read the generation

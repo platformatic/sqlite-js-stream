@@ -1,14 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  CompleteMultipartUploadCommand,
-  CreateMultipartUploadCommand,
-  GetObjectCommand,
-  HeadObjectCommand,
-  ListObjectsV2Command,
-  PutObjectCommand,
-  UploadPartCommand,
-} from '@aws-sdk/client-s3';
 
 import {
   ErrGenerationSuperseded,
@@ -20,7 +11,7 @@ import {
 import { fencingSuite } from '../../sqlite-js-stream/test/helpers/fencing-suite.ts';
 
 import { S3ReplicaClient, isFenced } from '../src/index.ts';
-import { MemoryS3 } from './helpers/memory-s3.ts';
+import { MemoryS3, type S3Request } from './helpers/memory-s3.ts';
 
 let seq = 0;
 
@@ -80,8 +71,8 @@ function setup(): { s3: MemoryS3; client: (generation: bigint | null) => S3Repli
   return { s3, client: (generation) => new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation, generationInKey: false }) };
 }
 
-function isLtxPut(command: unknown): boolean {
-  return command instanceof PutObjectCommand && (command.input.Key ?? '').endsWith('.ltx');
+function isLtxPut(command: S3Request): boolean {
+  return command.operation === 'putObject' && (command.input.Key ?? '').endsWith('.ltx');
 }
 
 test('isFenced: a file is ignored above the fence of a higher generation', () => {
@@ -194,7 +185,7 @@ test('an upload that lands while a generation registers stays part of the replic
   // new writer read the latest TXID.
   let raced = false;
   s3.onSend = async (command) => {
-    if (raced || !(command instanceof ListObjectsV2Command)) return;
+    if (raced || command.operation !== 'listObjectsV2') return;
     const state = await client(null).getGenerationState();
     if (state?.generation !== 2n) return;
     raced = true;
@@ -236,7 +227,7 @@ test('listing makes no HeadObject request without fences, and caches generations
   const { s3, client } = setup();
   let heads = 0;
   s3.onSend = (command) => {
-    if (command instanceof HeadObjectCommand) heads++;
+    if (command.operation === 'headObject') heads++;
   };
   const unfenced = client(null);
   await write(unfenced, 1n);
@@ -275,36 +266,34 @@ test('deleteAll keeps the generation object', async () => {
 test('MemoryS3 honors conditional requests like S3', async () => {
   const s3 = new MemoryS3();
   const put = (input: Record<string, unknown>) =>
-    s3.send(new PutObjectCommand({ Bucket: 'b', Key: 'k', Body: 'v', ...input }));
+    s3.putObject({ Bucket: 'b', Key: 'k', Body: 'v', ...input });
   const precondition = { name: 'PreconditionFailed', $metadata: { httpStatusCode: 412 } };
 
   const { ETag } = await put({ IfNoneMatch: '*' });
   await assert.rejects(put({ IfNoneMatch: '*' }), precondition);
   await assert.rejects(put({ IfMatch: '"other"' }), precondition);
   await assert.rejects(
-    s3.send(new PutObjectCommand({ Bucket: 'b', Key: 'missing', Body: 'v', IfMatch: ETag })),
+    s3.putObject({ Bucket: 'b', Key: 'missing', Body: 'v', IfMatch: ETag }),
     precondition,
   );
-  const { ETag: etag2 } = await s3.send(
-    new PutObjectCommand({ Bucket: 'b', Key: 'k', Body: 'v2', IfMatch: ETag }),
-  );
+  const { ETag: etag2 } = await s3.putObject({ Bucket: 'b', Key: 'k', Body: 'v2', IfMatch: ETag });
   assert.notEqual(etag2, ETag);
 
   // Reads.
-  await assert.rejects(s3.send(new GetObjectCommand({ Bucket: 'b', Key: 'k', IfMatch: ETag })), precondition);
-  await assert.rejects(s3.send(new GetObjectCommand({ Bucket: 'b', Key: 'k', IfNoneMatch: etag2 })), {
+  await assert.rejects(s3.getObject({ Bucket: 'b', Key: 'k', IfMatch: ETag }), precondition);
+  await assert.rejects(s3.getObject({ Bucket: 'b', Key: 'k', IfNoneMatch: etag2 }), {
     $metadata: { httpStatusCode: 304 },
   });
-  const head = await s3.send(new HeadObjectCommand({ Bucket: 'b', Key: 'k', IfMatch: etag2 }));
+  const head = await s3.headObject({ Bucket: 'b', Key: 'k', IfMatch: etag2 });
   assert.equal(head.ETag, etag2);
-  const list = await s3.send(new ListObjectsV2Command({ Bucket: 'b' }));
+  const list = await s3.listObjectsV2({ Bucket: 'b' });
   assert.equal(list.Contents[0].ETag, etag2);
 
   // A multipart completion that fails its precondition leaves the upload open.
-  const { UploadId } = await s3.send(new CreateMultipartUploadCommand({ Bucket: 'b', Key: 'k' }));
-  await s3.send(new UploadPartCommand({ Bucket: 'b', Key: 'k', UploadId, PartNumber: 1, Body: 'x' }));
+  const { UploadId } = await s3.createMultipartUpload({ Bucket: 'b', Key: 'k' });
+  await s3.uploadPart({ Bucket: 'b', Key: 'k', UploadId, PartNumber: 1, Body: 'x' });
   const complete = (input: Record<string, unknown>) =>
-    s3.send(new CompleteMultipartUploadCommand({ Bucket: 'b', Key: 'k', UploadId, ...input }));
+    s3.completeMultipartUpload({ Bucket: 'b', Key: 'k', UploadId, ...input });
   await assert.rejects(complete({ IfNoneMatch: '*' }), precondition);
   assert.equal(s3.multiparts.size, 1);
   const done = await complete({ IfMatch: etag2 });

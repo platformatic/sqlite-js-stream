@@ -1,6 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 
 import {
   ErrGenerationSuperseded,
@@ -10,7 +9,7 @@ import {
 } from '@platformatic/sqlite-js-stream';
 
 import { GenerationObjectName, S3ReplicaClient } from '../src/index.ts';
-import { MemoryS3 } from './helpers/memory-s3.ts';
+import { MemoryS3, type S3Request } from './helpers/memory-s3.ts';
 
 function makeBody(txID: bigint, size = 16, timestamp = 1700000000000): Uint8Array {
   const hdr: Header = {
@@ -53,8 +52,8 @@ async function txIDs(client: S3ReplicaClient): Promise<bigint[]> {
   return ids;
 }
 
-function isGenerationRead(command: unknown, prefix: string): boolean {
-  return command instanceof GetObjectCommand && command.input.Key === `${prefix}/${GenerationObjectName}`;
+function isGenerationRead(command: S3Request, prefix: string): boolean {
+  return command.operation === 'getObject' && command.input.Key === `${prefix}/${GenerationObjectName}`;
 }
 
 test('writeLtxFiles writes the files of several replicas in one call', async () => {
@@ -88,7 +87,7 @@ test('writeLtxFiles looks at the generation of a replica once, after the last of
   const events: string[] = [];
   s3.onSend = (command) => {
     if (isGenerationRead(command, 'db')) events.push('generation');
-    if (command instanceof PutObjectCommand && command.input.Key?.endsWith('.ltx')) events.push('file');
+    if (command.operation === 'putObject' && command.input.Key?.endsWith('.ltx')) events.push('file');
   };
 
   const results = await S3ReplicaClient.writeLtxFiles([file(client, 1n), file(client, 2n), file(client, 3n)]);
@@ -122,7 +121,7 @@ test('writeLtxFiles does not acknowledge the files of a replica superseded while
   s3.onSend = async (command) => {
     if (
       !registered &&
-      command instanceof PutObjectCommand &&
+      command.operation === 'putObject' &&
       /^db\/.*0000000000000002-0000000000000002\.g0000000000000001\.ltx$/.test(command.input.Key ?? '')
     ) {
       registered = true;
@@ -180,7 +179,7 @@ test('writeLtxFiles gives a failed upload as the result of its file, and writes 
   const a = new S3ReplicaClient({ bucket: 'b', prefix: 'a', client: s3 });
   const b = new S3ReplicaClient({ bucket: 'b', prefix: 'b', client: s3 });
   s3.onSend = (command) => {
-    if (command instanceof PutObjectCommand && command.input.Key?.startsWith('a/')) {
+    if (command.operation === 'putObject' && command.input.Key?.startsWith('a/')) {
       throw new Error('the store is away');
     }
   };
@@ -206,7 +205,7 @@ test('writeLtxFiles writes the files of a replica in order, and at most `concurr
   let most = 0;
   const order: string[] = [];
   s3.onSend = async (command) => {
-    if (!(command instanceof PutObjectCommand)) return;
+    if (command.operation !== 'putObject') return;
     most = Math.max(most, ++inFlight);
     order.push(command.input.Key!);
     await new Promise((resolve) => setImmediate(resolve));
@@ -281,7 +280,7 @@ test('writeLtxFiles acknowledges a file against the generation it was written un
   // The client itself registers the next generation while its first file is on its way
   let registered = false;
   s3.onSend = async (command) => {
-    if (!registered && command instanceof PutObjectCommand && command.input.Key?.endsWith('.ltx')) {
+    if (!registered && command.operation === 'putObject' && command.input.Key?.endsWith('.ltx')) {
       registered = true;
       await client.registerGeneration(2n);
     }
@@ -316,7 +315,7 @@ test('writeLtxFiles writes nothing of a replica whose client changed generation 
   let registered = false;
   const puts: string[] = [];
   s3.onSend = async (command) => {
-    if (!(command instanceof PutObjectCommand) || !command.input.Key?.endsWith('.ltx')) return;
+    if (command.operation !== 'putObject' || !command.input.Key?.endsWith('.ltx')) return;
     puts.push(command.input.Key);
     if (!registered) {
       registered = true;
@@ -347,7 +346,7 @@ test('writeLtxFiles does not acknowledge a hidden file when its client changes g
   // while it reads the generation of the replica to acknowledge the file.
   let stage = 0;
   s3.onSend = async (command) => {
-    if (stage === 0 && command instanceof PutObjectCommand && command.input.Key?.endsWith('.ltx')) {
+    if (stage === 0 && command.operation === 'putObject' && command.input.Key?.endsWith('.ltx')) {
       stage = 1;
       await owner.registerGeneration(2n);
       stage = 2;
@@ -370,7 +369,7 @@ test('writeLtxFiles does not acknowledge a hidden file when its client changes g
   await single.registerGeneration(1n);
   stage = 0;
   s3.onSend = async (command) => {
-    if (stage === 0 && command instanceof PutObjectCommand && command.input.Key?.endsWith('.ltx')) {
+    if (stage === 0 && command.operation === 'putObject' && command.input.Key?.endsWith('.ltx')) {
       stage = 1;
       await next.registerGeneration(2n);
       stage = 2;

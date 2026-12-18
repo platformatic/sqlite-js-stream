@@ -4,8 +4,8 @@
  * Object layout mirrors the file backend:
  *   `{prefix}ltx/{level}/{minTXID}-{maxTXID}.ltx`
  *
- * The implementation talks to S3 through the AWS SDK v3 {@link S3Client}. A
- * minimal `send`-shaped client can be injected (e.g. an in-memory fake in
+ * The implementation talks to S3 through the {@link S3Client} of fast-s3. A
+ * client with the same methods can be injected (e.g. an in-memory fake in
  * tests) so the upload strategy is testable without network access.
  *
  * Creation timestamps are preserved on upload as the `ltx-timestamp` object
@@ -35,19 +35,7 @@
 import { Readable } from 'node:stream';
 import { deflateSync, inflateSync } from 'node:zlib';
 
-import {
-  S3Client,
-  AbortMultipartUploadCommand,
-  CompleteMultipartUploadCommand,
-  CreateMultipartUploadCommand,
-  DeleteObjectsCommand,
-  GetObjectCommand,
-  HeadBucketCommand,
-  HeadObjectCommand,
-  ListObjectsV2Command,
-  PutObjectCommand,
-  UploadPartCommand,
-} from '@aws-sdk/client-s3';
+import { S3Client } from '@platformatic/fast-s3';
 
 import {
   DefaultLeasePath,
@@ -71,19 +59,32 @@ import {
 } from '@platformatic/sqlite-js-stream';
 
 import { LRUMapWithDelete } from 'mnemonist';
+import { Agent } from 'undici';
 
-import { DirectRequests, type DirectRequestsOptions } from './direct.ts';
 import { isConditionalConflict, isNotFound, isPreconditionFailed, readBody } from './util.ts';
 
 /** The strategy identifier reported by {@link S3ReplicaClient.type}. */
 export const ReplicaClientType = 's3';
 
 /**
- * Minimal shape of a client used to send commands. The AWS SDK v3 `S3Client`
- * satisfies this; tests inject an in-memory fake instead of hitting the network.
+ * The operations of S3 which are used, each a method which takes the input of
+ * the operation and resolves with its output, as the AWS SDK defines them.
+ * The `S3Client` of fast-s3 satisfies this; tests inject an in-memory fake
+ * instead of hitting the network.
  */
 export interface S3ClientLike {
-  send(command: any): Promise<any>;
+  headBucket(input: any): Promise<any>;
+  headObject(input: any): Promise<any>;
+  getObject(input: any): Promise<any>;
+  putObject(input: any): Promise<any>;
+  /** Only the {@link S3Leaser} deletes one object at a time. */
+  deleteObject(input: any): Promise<any>;
+  deleteObjects(input: any): Promise<any>;
+  listObjectsV2(input: any): Promise<any>;
+  createMultipartUpload(input: any): Promise<any>;
+  uploadPart(input: any): Promise<any>;
+  completeMultipartUpload(input: any): Promise<any>;
+  abortMultipartUpload(input: any): Promise<any>;
 }
 
 /** A file of {@link S3ReplicaClient.writeLtxFiles}: where it goes, and its bytes. */
@@ -131,31 +132,25 @@ export interface S3ReplicaClientOptions {
   bucket: string;
   /** Object key prefix (e.g. `backup`). Trailing slash is added as needed. */
   prefix?: string;
-  /** AWS region. Defaults to the AWS SDK region resolution chain. */
+  /** AWS region. Defaults to `AWS_REGION`, then to the shared config file, as with the AWS SDK. */
   region?: string;
   /** Custom endpoint URL (e.g. for MinIO / LocalStack). */
   endpoint?: string;
   accessKeyId?: string;
   secretAccessKey?: string;
   sessionToken?: string;
-  /** Inject a preconfigured client. Mostly for tests. */
-  client?: S3ClientLike;
   /**
-   * Whether the two requests of an acknowledged write, the upload of a small
-   * LTX file and the read of the generation object, are sent without the
-   * request stack of the AWS SDK, which costs more CPU than the rest of a
-   * small write. The client, when it is an AWS SDK v3 one, still gives the
-   * endpoint, the region and the credentials, and gets every request which is
-   * not answered as expected: it retries and reports errors as before. The
-   * upload is signed with the SHA-256 of the file, which the store checks, in
-   * place of the SDK's CRC32 checksum. Defaults to true.
+   * The client every request is sent with: an `S3Client` of fast-s3, made
+   * with the options the store needs (`forcePathStyle`, a `dispatcher`, the
+   * retries, ...), which the caller closes. One client can be given to all
+   * the replica clients of a process. A client of the AWS SDK which only has
+   * `send()` is not accepted.
    *
-   * An object in place of `true` says how they are sent: the undici
-   * `dispatcher`, in place of the shared one of 50 connections to a store,
-   * and the `pause` in milliseconds after a request the SDK had to send
-   * again (30,000).
+   * By default a client is made from the connection options above. The
+   * clients made that way share their connections: at most 128 to a store
+   * for all the replica clients of the process.
    */
-  directRequests?: boolean | DirectRequestsOptions;
+  client?: S3ClientLike;
   /**
    * Whether a fenced client names the level-0 files it writes after its
    * generation: `{minTXID}-{maxTXID}.g{generation}.ltx`. Two writers of
@@ -211,14 +206,14 @@ export interface S3DeletePrefixOptions {
    * are normalized away. Must not be empty.
    */
   prefix: string;
-  /** AWS region. Defaults to the AWS SDK region resolution chain. */
+  /** AWS region. Defaults to `AWS_REGION`, then to the shared config file, as with the AWS SDK. */
   region?: string;
   /** Custom endpoint URL (e.g. for MinIO / LocalStack). */
   endpoint?: string;
   accessKeyId?: string;
   secretAccessKey?: string;
   sessionToken?: string;
-  /** Inject a preconfigured client. */
+  /** Inject a preconfigured client, see {@link S3ReplicaClientOptions.client}. */
   client?: S3ClientLike;
   /**
    * Fences the deletion: it fails with {@link ErrGenerationSuperseded} if a
@@ -274,6 +269,28 @@ function replicaOfKey(key: string): string | null {
   return LTX_KEY_RE.exec(key)?.[1] ?? null;
 }
 
+/**
+ * The connections of the clients made here, opened on first use and shared by
+ * all the replica clients of the process. Without it, every replica client
+ * would open its own connections to the store. Its settings are the ones
+ * fast-s3 gives to the connections of a client.
+ *
+ * It is never closed: undici unrefs idle sockets, so they do not keep the
+ * process alive.
+ */
+let sharedAgent: Agent | null = null;
+
+function sharedDispatcher(): Agent {
+  sharedAgent ??= new Agent({
+    connections: 128,
+    pipelining: 1,
+    keepAliveTimeout: 20_000,
+    connect: { timeout: 10_000 },
+    allowH2: false,
+  });
+  return sharedAgent;
+}
+
 /** Builds an S3 client from connection options, unless one is injected. */
 function createClient(opts: {
   client?: S3ClientLike;
@@ -283,20 +300,26 @@ function createClient(opts: {
   secretAccessKey?: string;
   sessionToken?: string;
 }): S3ClientLike {
-  return (
-    opts.client ??
-    new S3Client({
-      region: opts.region,
-      endpoint: opts.endpoint,
-      credentials: opts.accessKeyId
-        ? {
-            accessKeyId: opts.accessKeyId,
-            secretAccessKey: opts.secretAccessKey ?? '',
-            sessionToken: opts.sessionToken,
-          }
-        : undefined,
-    })
-  );
+  if (opts.client !== undefined) {
+    if (typeof opts.client.getObject !== 'function') {
+      throw new TypeError(
+        'S3 replica client: client must be an S3Client of @platformatic/fast-s3, or have the same methods (an AWS SDK client which only has send() is not accepted)',
+      );
+    }
+    return opts.client;
+  }
+  return new S3Client({
+    region: opts.region,
+    endpoint: opts.endpoint,
+    credentials: opts.accessKeyId
+      ? {
+          accessKeyId: opts.accessKeyId,
+          secretAccessKey: opts.secretAccessKey ?? '',
+          sessionToken: opts.sessionToken,
+        }
+      : undefined,
+    dispatcher: sharedDispatcher(),
+  });
 }
 
 /**
@@ -632,8 +655,6 @@ export class S3ReplicaClient implements ReplicaClient {
   readonly bucket: string;
   readonly prefix: string;
   private client: S3ClientLike;
-  /** The requests of a write which do not go through the SDK, if any. */
-  private direct: DirectRequests | null;
   private logger: Logger = noopLogger;
   private generation: bigint | null;
   /** The higher generation that superseded this client, once observed. */
@@ -681,10 +702,6 @@ export class S3ReplicaClient implements ReplicaClient {
     this.prefix = normalizePrefix(opts.prefix ?? '');
     this.generation = opts.generation ?? null;
     this.client = createClient(opts);
-    this.direct =
-      opts.directRequests === false
-        ? null
-        : DirectRequests.for(this.client, opts.directRequests === true ? {} : opts.directRequests);
     this.generationInKey = opts.generationInKey ?? true;
     const fileKeyCacheSize = opts.fileKeyCacheSize ?? DEFAULT_FILE_KEY_CACHE_SIZE;
     if (!Number.isSafeInteger(fileKeyCacheSize) || fileKeyCacheSize < 1) {
@@ -724,7 +741,7 @@ export class S3ReplicaClient implements ReplicaClient {
 
   private async checkBucket(): Promise<void> {
     try {
-      await this.client.send(new HeadBucketCommand({ Bucket: this.bucket }));
+      await this.client.headBucket({ Bucket: this.bucket });
       this.bucketChecked = true;
     } catch (err) {
       this.logger.debug('s3 head bucket failed', err);
@@ -782,9 +799,7 @@ export class S3ReplicaClient implements ReplicaClient {
     }
 
     const prefix = this.levelPrefix(0);
-    const res = await this.client.send(
-      new ListObjectsV2Command({ Bucket: this.bucket, Prefix: `${prefix}${name.slice(0, -3)}` }),
-    );
+    const res = await this.client.listObjectsV2({ Bucket: this.bucket, Prefix: `${prefix}${name.slice(0, -3)}` });
     const candidates: ListedFile[] = [];
     for (const obj of (res.Contents ?? []) as Array<{ Key?: string; ETag?: string; Size?: number; LastModified?: Date }>) {
       if (!obj.Key) continue;
@@ -842,9 +857,7 @@ export class S3ReplicaClient implements ReplicaClient {
   private async readGenerationObject(): Promise<{ state: GenerationState; etag: string } | null> {
     let res;
     try {
-      res =
-        (await this.direct?.get(this.bucket, this.generationKey(), this.logger)) ??
-        (await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: this.generationKey() })));
+      res = await this.client.getObject({ Bucket: this.bucket, Key: this.generationKey() });
     } catch (err) {
       if (isNotFound(err)) return null;
       throw err;
@@ -859,15 +872,13 @@ export class S3ReplicaClient implements ReplicaClient {
    */
   private async writeGenerationObject(state: GenerationState, etag: string | null): Promise<boolean> {
     try {
-      await this.client.send(
-        new PutObjectCommand({
-          Bucket: this.bucket,
-          Key: this.generationKey(),
-          Body: encodeGenerationState(state),
-          ContentType: 'application/json',
-          ...(etag === null ? { IfNoneMatch: '*' } : { IfMatch: etag }),
-        }),
-      );
+      await this.client.putObject({
+        Bucket: this.bucket,
+        Key: this.generationKey(),
+        Body: encodeGenerationState(state),
+        ContentType: 'application/json',
+        ...(etag === null ? { IfNoneMatch: '*' } : { IfMatch: etag }),
+      });
       return true;
     } catch (err) {
       if (isPreconditionFailed(err) || isConditionalConflict(err)) return false;
@@ -1008,7 +1019,7 @@ export class S3ReplicaClient implements ReplicaClient {
   private async objectGeneration(key: string, etag: string | undefined): Promise<bigint | null> {
     let head;
     try {
-      head = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }));
+      head = await this.client.headObject({ Bucket: this.bucket, Key: key });
     } catch (err) {
       if (isNotFound(err)) return null;
       throw err;
@@ -1188,13 +1199,11 @@ export class S3ReplicaClient implements ReplicaClient {
     const prefix = `${this.prefix ? `${this.prefix}/` : ''}ltx/`;
     let token: string | undefined;
     do {
-      const res = await this.client.send(
-        new ListObjectsV2Command({
-          Bucket: this.bucket,
-          Prefix: prefix,
-          ContinuationToken: token,
-        }),
-      );
+      const res = await this.client.listObjectsV2({
+        Bucket: this.bucket,
+        Prefix: prefix,
+        ContinuationToken: token,
+      });
       const page: ListedFile[] = [];
       for (const obj of res.Contents ?? []) {
         if (!obj.Key) continue;
@@ -1241,13 +1250,11 @@ export class S3ReplicaClient implements ReplicaClient {
 
     let token: string | undefined;
     do {
-      const res = await this.client.send(
-        new ListObjectsV2Command({
-          Bucket: this.bucket,
-          Prefix: prefix,
-          ContinuationToken: token,
-        }),
-      );
+      const res = await this.client.listObjectsV2({
+        Bucket: this.bucket,
+        Prefix: prefix,
+        ContinuationToken: token,
+      });
       const page: ListedFile[] = [];
       for (const obj of res.Contents ?? []) {
         if (!obj.Key) continue;
@@ -1312,7 +1319,7 @@ export class S3ReplicaClient implements ReplicaClient {
     try {
       // A zero offset/size is a full read; no HeadObject round-trip needed.
       if (opts.offset === 0 && opts.size === 0) {
-        const res = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }));
+        const res = await this.client.getObject({ Bucket: this.bucket, Key: key });
         if (opts.level !== 0) return res.Body as Readable;
         if (res.ContentLength === undefined) return await expandUnsized(res.Body, this.logger);
         if (res.ContentLength > MAX_SMALL_OBJECT_LIMIT) return res.Body as Readable;
@@ -1337,9 +1344,7 @@ export class S3ReplicaClient implements ReplicaClient {
    * object. The range keeps a larger object from being downloaded.
    */
   private async readSmallFile(key: string): Promise<Uint8Array | null> {
-    const res = await this.client.send(
-      new GetObjectCommand({ Bucket: this.bucket, Key: key, Range: `bytes=0-${MAX_SMALL_OBJECT_LIMIT}` }),
-    );
+    const res = await this.client.getObject({ Bucket: this.bucket, Key: key, Range: `bytes=0-${MAX_SMALL_OBJECT_LIMIT}` });
     // The answer to the range has one byte more than a small object at most, and is read to its end. A store which
     // ignored the range answers with the whole object: what is left of a large one is not read.
     const reader = new BodyReader(res.Body, this.logger);
@@ -1357,9 +1362,7 @@ export class S3ReplicaClient implements ReplicaClient {
     const end = opts.size > 0 ? String(opts.offset + opts.size - 1) : '';
     let res;
     try {
-      res = await this.client.send(
-        new GetObjectCommand({ Bucket: this.bucket, Key: key, Range: `bytes=${opts.offset}-${end}` }),
-      );
+      res = await this.client.getObject({ Bucket: this.bucket, Key: key, Range: `bytes=${opts.offset}-${end}` });
     } catch (err) {
       if (!isInvalidRange(err)) throw err;
       // Past the end of the object, but not of the file if it is stored compressed
@@ -1544,15 +1547,13 @@ export class S3ReplicaClient implements ReplicaClient {
 
     const uploadPart = async (buf: Uint8Array): Promise<void> => {
       partNumber++;
-      const res = await this.client.send(
-        new UploadPartCommand({
-          Bucket: this.bucket,
-          Key: key,
-          UploadId: uploadId!,
-          PartNumber: partNumber,
-          Body: buf,
-        }),
-      );
+      const res = await this.client.uploadPart({
+        Bucket: this.bucket,
+        Key: key,
+        UploadId: uploadId!,
+        PartNumber: partNumber,
+        Body: buf,
+      });
       uploadedParts.push({ PartNumber: partNumber, ETag: res.ETag ?? `etag-${partNumber}` });
     };
 
@@ -1585,13 +1586,11 @@ export class S3ReplicaClient implements ReplicaClient {
         accLen += bytes.length;
 
         if (uploadId === null && accLen >= MULTIPART_MIN_PART_SIZE) {
-          const res = await this.client.send(
-            new CreateMultipartUploadCommand({
-              Bucket: this.bucket,
-              Key: key,
-              Metadata: metadataFor(Number(unmarshalHeader(headerBytes!).timestamp)),
-            }),
-          );
+          const res = await this.client.createMultipartUpload({
+            Bucket: this.bucket,
+            Key: key,
+            Metadata: metadataFor(Number(unmarshalHeader(headerBytes!).timestamp)),
+          });
           uploadId = res.UploadId;
           await uploadPart(concatBytes(acc));
           acc = [];
@@ -1629,34 +1628,22 @@ export class S3ReplicaClient implements ReplicaClient {
       // completes the multipart upload.
       const commit = async (condition: WriteCondition): Promise<{ ETag?: string }> => {
         if (stored !== null) {
-          if (this.direct !== null) {
-            const headers: Record<string, string> = { 'content-type': 'application/octet-stream' };
-            for (const [name, value] of Object.entries(metadataFor(timestamp))) headers[`x-amz-meta-${name}`] = value;
-            if ('IfNoneMatch' in condition) headers['if-none-match'] = condition.IfNoneMatch;
-            if ('IfMatch' in condition) headers['if-match'] = condition.IfMatch;
-            const sent = await this.direct.put(this.bucket, key, stored, headers, this.logger);
-            if (sent !== null) return sent;
-          }
-          return this.client.send(
-            new PutObjectCommand({
-              Bucket: this.bucket,
-              Key: key,
-              Body: stored,
-              ContentLength: stored.length,
-              Metadata: metadataFor(timestamp),
-              ...condition,
-            }),
-          );
-        }
-        return this.client.send(
-          new CompleteMultipartUploadCommand({
+          return this.client.putObject({
             Bucket: this.bucket,
             Key: key,
-            UploadId: uploadId!,
-            MultipartUpload: { Parts: uploadedParts },
+            Body: stored,
+            ContentLength: stored.length,
+            Metadata: metadataFor(timestamp),
             ...condition,
-          }),
-        );
+          });
+        }
+        return this.client.completeMultipartUpload({
+          Bucket: this.bucket,
+          Key: key,
+          UploadId: uploadId!,
+          MultipartUpload: { Parts: uploadedParts },
+          ...condition,
+        });
       };
 
       const info: FileInfo = {
@@ -1698,13 +1685,11 @@ export class S3ReplicaClient implements ReplicaClient {
     } finally {
       if (uploadId !== null && !completed) {
         await this.client
-          .send(
-            new AbortMultipartUploadCommand({
-              Bucket: this.bucket,
-              Key: key,
-              UploadId: uploadId,
-            }),
-          )
+          .abortMultipartUpload({
+            Bucket: this.bucket,
+            Key: key,
+            UploadId: uploadId,
+          })
           .catch(() => {});
       }
     }
@@ -1744,7 +1729,7 @@ export class S3ReplicaClient implements ReplicaClient {
 
       let head;
       try {
-        head = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }));
+        head = await this.client.headObject({ Bucket: this.bucket, Key: key });
       } catch (err) {
         if (isNotFound(err)) {
           condition = { IfNoneMatch: '*' }; // deleted meanwhile
@@ -1786,12 +1771,10 @@ export class S3ReplicaClient implements ReplicaClient {
     }
     for (let i = 0; i < objects.length; i += 1000) {
       await this.assertGeneration();
-      await this.client.send(
-        new DeleteObjectsCommand({
-          Bucket: this.bucket,
-          Delete: { Objects: objects.slice(i, i + 1000), Quiet: true },
-        }),
-      );
+      await this.client.deleteObjects({
+        Bucket: this.bucket,
+        Delete: { Objects: objects.slice(i, i + 1000), Quiet: true },
+      });
     }
   }
 
@@ -1827,7 +1810,6 @@ export class S3ReplicaClient implements ReplicaClient {
     }
     const bucket = opts.bucket;
     const generation = opts.generation ?? null;
-    const ownClient = opts.client === undefined;
     const client = createClient(opts);
 
     const replicas = new Set<string>();
@@ -1839,9 +1821,7 @@ export class S3ReplicaClient implements ReplicaClient {
       if (generation === null) return;
       let res;
       try {
-        res = await client.send(
-          new GetObjectCommand({ Bucket: bucket, Key: `${replica}/${GenerationObjectName}` }),
-        );
+        res = await client.getObject({ Bucket: bucket, Key: `${replica}/${GenerationObjectName}` });
       } catch (err) {
         if (isNotFound(err)) return;
         throw err;
@@ -1852,12 +1832,10 @@ export class S3ReplicaClient implements ReplicaClient {
 
     const flush = async (objects: Array<{ Key: string }>): Promise<void> => {
       for (let i = 0; i < objects.length; i += 1000) {
-        const res = await client.send(
-          new DeleteObjectsCommand({
-            Bucket: bucket,
-            Delete: { Objects: objects.slice(i, i + 1000), Quiet: true },
-          }),
-        );
+        const res = await client.deleteObjects({
+          Bucket: bucket,
+          Delete: { Objects: objects.slice(i, i + 1000), Quiet: true },
+        });
         const failed = (res?.Errors ?? []) as Array<{ Key?: string; Code?: string; Message?: string }>;
         if (failed.length > 0) {
           const e = failed[0];
@@ -1866,44 +1844,38 @@ export class S3ReplicaClient implements ReplicaClient {
       }
     };
 
-    try {
-      let token: string | undefined;
-      do {
-        const res = await client.send(
-          new ListObjectsV2Command({ Bucket: bucket, Prefix: `${prefix}/`, ContinuationToken: token }),
-        );
-        for (const obj of (res.Contents ?? []) as Array<{ Key?: string }>) {
-          const key = obj.Key;
-          if (!key) continue;
-          const replica = replicaOfKey(key);
-          if (replica !== null) {
-            replicas.add(replica);
-            if (!checked.has(replica)) {
-              await assertReplica(replica);
-              checked.add(replica);
-            }
-          }
-          if (key.endsWith(`/${GenerationObjectName}`)) {
-            generationKeys.push(key);
-            continue;
-          }
-          pending.push({ Key: key });
-          if (pending.length >= 1000) {
-            await flush(pending);
-            pending = [];
+    let token: string | undefined;
+    do {
+      const res = await client.listObjectsV2({ Bucket: bucket, Prefix: `${prefix}/`, ContinuationToken: token });
+      for (const obj of (res.Contents ?? []) as Array<{ Key?: string }>) {
+        const key = obj.Key;
+        if (!key) continue;
+        const replica = replicaOfKey(key);
+        if (replica !== null) {
+          replicas.add(replica);
+          if (!checked.has(replica)) {
+            await assertReplica(replica);
+            checked.add(replica);
           }
         }
-        token = res.IsTruncated ? (res.NextContinuationToken ?? undefined) : undefined;
-      } while (token);
-      await flush(pending);
-
-      for (const key of generationKeys) {
-        await assertReplica(key.slice(0, -(GenerationObjectName.length + 1)));
+        if (key.endsWith(`/${GenerationObjectName}`)) {
+          generationKeys.push(key);
+          continue;
+        }
+        pending.push({ Key: key });
+        if (pending.length >= 1000) {
+          await flush(pending);
+          pending = [];
+        }
       }
-      await flush(generationKeys.map((Key) => ({ Key })));
-    } finally {
-      if (ownClient) (client as S3Client).destroy();
+      token = res.IsTruncated ? (res.NextContinuationToken ?? undefined) : undefined;
+    } while (token);
+    await flush(pending);
+
+    for (const key of generationKeys) {
+      await assertReplica(key.slice(0, -(GenerationObjectName.length + 1)));
     }
+    await flush(generationKeys.map((Key) => ({ Key })));
     return [...replicas].sort();
   }
 
@@ -1917,21 +1889,17 @@ export class S3ReplicaClient implements ReplicaClient {
     const generationKey = this.generationKey();
     let token: string | undefined;
     do {
-      const res = await this.client.send(
-        new ListObjectsV2Command({ Bucket: this.bucket, Prefix: prefix, ContinuationToken: token }),
-      );
+      const res = await this.client.listObjectsV2({ Bucket: this.bucket, Prefix: prefix, ContinuationToken: token });
       const contents = (res.Contents ?? []) as Array<{ Key?: string }>;
       const objects = contents
         .filter((o) => o.Key && o.Key !== generationKey)
         .map((o) => ({ Key: o.Key! }));
       for (let i = 0; i < objects.length; i += 1000) {
         await this.assertGeneration();
-        await this.client.send(
-          new DeleteObjectsCommand({
-            Bucket: this.bucket,
-            Delete: { Objects: objects.slice(i, i + 1000), Quiet: true },
-          }),
-        );
+        await this.client.deleteObjects({
+          Bucket: this.bucket,
+          Delete: { Objects: objects.slice(i, i + 1000), Quiet: true },
+        });
       }
       token = res.IsTruncated ? (res.NextContinuationToken ?? undefined) : undefined;
     } while (token);
