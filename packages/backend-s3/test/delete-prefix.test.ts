@@ -1,6 +1,6 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { CreateBucketCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { S3Client } from '@platformatic/fast-s3';
 
 import { marshalHeader } from '@platformatic/sqlite-js-stream';
 
@@ -24,18 +24,18 @@ function newRealClient(): S3Client {
   return new S3Client({ endpoint, forcePathStyle: true, region: process.env.AWS_REGION ?? 'us-east-1' });
 }
 
-/** A client of the real store, destroyed after the test. */
+/** A client of the real store, closed after the test. */
 function realClient(t: TestContext): S3Client {
   const client = newRealClient();
-  t.after(() => client.destroy());
+  t.after(() => client.close());
   return client;
 }
 
 if (endpoint) {
   const client = newRealClient();
-  await client.send(new CreateBucketCommand({ Bucket: bucket })).catch((err) => {
+  await client.createBucket({ Bucket: bucket }).catch((err) => {
     if (err?.name !== 'BucketAlreadyOwnedByYou' && err?.name !== 'BucketAlreadyExists') throw err;
-  }).finally(() => client.destroy());
+  }).finally(() => client.close());
 }
 
 function backend(client: S3ClientLike, bucketName: string): DeletePrefixBackend {
@@ -64,16 +64,16 @@ test('s3 deletePrefix deletes every object under the prefix, across listing page
   keys.push(`${prefix}/b/c/ltx/1/0000000000000001-0000000000000001.ltx`);
   keys.push(`${prefix}x/ltx/0/0000000000000001-0000000000000001.ltx`);
   for (let i = 0; i < keys.length; i += 50) {
-    await Promise.all(keys.slice(i, i + 50).map((Key) => client.send(new PutObjectCommand({
+    await Promise.all(keys.slice(i, i + 50).map((Key) => client.putObject({
       Bucket: bucket,
       Key,
       Body: Key.endsWith('generation.json') ? '{"generation":"1","fences":[]}' : 'x',
-    }))));
+    })));
   }
 
   assert.deepEqual(await S3ReplicaClient.deletePrefix({ bucket, prefix, client }), [`${prefix}/a`, `${prefix}/b/c`]);
 
-  const left = await client.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix }));
+  const left = await client.listObjectsV2({ Bucket: bucket, Prefix: prefix });
   assert.deepEqual((left.Contents ?? []).map((o) => o.Key), [`${prefix}x/ltx/0/0000000000000001-0000000000000001.ltx`]);
 });
 
@@ -83,7 +83,7 @@ test('s3 deletePrefix deletes the lease objects', { skip }, async (t) => {
   await new S3Leaser({ bucket, prefix: `${prefix}/a`, client }).acquireLease();
 
   assert.deepEqual(await S3ReplicaClient.deletePrefix({ bucket, prefix, client }), [`${prefix}/a`]);
-  const left = await client.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: `${prefix}/` }));
+  const left = await client.listObjectsV2({ Bucket: bucket, Prefix: `${prefix}/` });
   assert.equal(left.KeyCount ?? 0, 0);
 });
 

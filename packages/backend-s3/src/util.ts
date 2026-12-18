@@ -5,8 +5,9 @@
 
 /** Reads all bytes from an S3 body (stream or Buffer). */
 export async function readBody(body: any): Promise<Uint8Array> {
-  // AWS SDK v3 returns a mix; normalize to a Uint8Array.
   if (body instanceof Uint8Array) return body;
+  // The body of fast-s3 reads itself whole, which costs less than reading it as a stream.
+  if (typeof body?.bytes === 'function') return body.bytes();
   if (typeof body?.on === 'function') {
     // Node stream.
     const chunks: Uint8Array[] = [];

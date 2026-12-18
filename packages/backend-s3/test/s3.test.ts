@@ -16,8 +16,7 @@ import {
   S3ReplicaClient,
   type S3ReplicaClientOptions,
 } from '../src/index.ts';
-import { GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
-import { MemoryS3 } from './helpers/memory-s3.ts';
+import { MemoryS3, type S3Request } from './helpers/memory-s3.ts';
 import { createWALDB } from './helpers/db.ts';
 
 function concatBytes(chunks: readonly Uint8Array[]): Uint8Array {
@@ -214,7 +213,7 @@ test('openLtxFile reads a range with one request, without HeadObject, once it kn
     metadata: {},
     lastModified: new Date(),
   });
-  const sent: unknown[] = [];
+  const sent: S3Request[] = [];
   s3.onSend = (command) => {
     sent.push(command);
   };
@@ -227,8 +226,8 @@ test('openLtxFile reads a range with one request, without HeadObject, once it kn
   assert.deepEqual(await read(105, 0), []);
   // The first read of a level-0 file this client did not list looks for its key, once
   assert.equal(sent.length, 4);
-  assert.ok(sent[0] instanceof ListObjectsV2Command);
-  assert.ok(sent.slice(1).every((command) => command instanceof GetObjectCommand));
+  assert.equal(sent[0].operation, 'listObjectsV2');
+  assert.ok(sent.slice(1).every((command) => command.operation === 'getObject'));
 });
 
 test('openLtxFile throws for a missing object', async () => {

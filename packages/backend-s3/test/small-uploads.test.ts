@@ -11,7 +11,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { inflateSync } from 'node:zlib';
-import { GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 
 import {
   fetchLtxHeader,
@@ -31,7 +30,7 @@ import {
   SMALL_UPLOAD_MAX_FILE_SIZE,
   type S3ReplicaClientOptions,
 } from '../src/index.ts';
-import { MemoryS3 } from './helpers/memory-s3.ts';
+import { MemoryS3, type S3Request } from './helpers/memory-s3.ts';
 import { createWALDB } from './helpers/db.ts';
 
 /** An LTX header followed by `tail`: a header is 100 bytes, most of them zeros. */
@@ -97,10 +96,10 @@ function plainKey(txid: bigint, level = 0): string {
 function setup(): {
   s3: MemoryS3;
   client: (generation: bigint | null, opts?: Partial<S3ReplicaClientOptions>) => S3ReplicaClient;
-  sent: () => unknown[];
+  sent: () => S3Request[];
 } {
   const s3 = new MemoryS3();
-  let commands: unknown[] = [];
+  let commands: S3Request[] = [];
   s3.onSend = (command) => {
     commands.push(command);
   };
@@ -156,7 +155,7 @@ test('a compressed file is read whole or by ranges of the file, by its writer an
   await read(writer, 1n, 120, 30);
   const commands = sent();
   assert.equal(commands.length, 1);
-  assert.ok(commands[0] instanceof GetObjectCommand);
+  assert.equal(commands[0].operation, 'getObject');
   assert.equal(commands[0].input.Range, `bytes=0-${MAX_SMALL_OBJECT_LIMIT}`);
 });
 
@@ -175,7 +174,7 @@ test('direct byte reads return the requested range of compressed and plain files
       assert.deepEqual(Buffer.from(bytes), Buffer.from(body.subarray(offset, size ? offset + size : undefined)));
       const commands = sent();
       if (offset < body.length) assert.equal(commands.length, 1);
-      assert.ok(commands.every((command) => command instanceof GetObjectCommand));
+      assert.ok(commands.every((command) => command.operation === 'getObject'));
     }
   }
 });
@@ -364,7 +363,7 @@ class Unsized extends MemoryS3 {
   /** The most bodies which were open when another object was asked for. */
   openAtSend = 0;
   /** Fails the requests for an object it returns true for. */
-  fail: ((command: GetObjectCommand) => boolean) | null = null;
+  fail: ((command: S3Request) => boolean) | null = null;
   /** The size of the chunks a body comes in: all of it at once by default. */
   chunkSize = Infinity;
   /** The bytes of the bodies which were read from the store. */
@@ -374,14 +373,14 @@ class Unsized extends MemoryS3 {
   /** Whether the whole object is the answer to a range, as from a store which does not know ranges. */
   ignoreRanges = false;
 
-  async send(command: unknown): Promise<any> {
-    if (command instanceof GetObjectCommand) {
+  async send(command: S3Request): Promise<any> {
+    if (command.operation === 'getObject') {
       this.openAtSend = Math.max(this.openAtSend, this.open);
       if (this.fail?.(command)) throw new Error('the request failed');
       if (this.ignoreRanges) command.input.Range = undefined;
     }
     const res = await super.send(command);
-    if (command instanceof GetObjectCommand) {
+    if (command.operation === 'getObject') {
       delete res.ContentLength;
       delete res.ContentRange;
       const body = await buffer(res.Body);
@@ -562,7 +561,7 @@ test('a range of a large level-0 file is read without the rest of the file', asy
   assert.deepEqual(await read(writer, 1n, 5000, 100), body.subarray(5000, 5100));
   const commands = sent();
   assert.equal(commands.length, 1);
-  assert.ok(commands[0] instanceof GetObjectCommand);
+  assert.equal(commands[0].operation, 'getObject');
   assert.equal(commands[0].input.Range, 'bytes=5000-5099');
 });
 
@@ -585,7 +584,7 @@ test('a file written again in the other form is read by a client which remembers
   assert.deepEqual(await read(reader, 1n, 100, 20), small.subarray(100, 120));
   assert.deepEqual(await read(reader, 1n, 185, 20), small.subarray(185));
   const commands = sent();
-  assert.equal(commands.filter((command) => command instanceof ListObjectsV2Command).length, 0);
+  assert.equal(commands.filter((command) => command.operation === 'listObjectsV2').length, 0);
   assert.equal(commands.length, 4);
 });
 

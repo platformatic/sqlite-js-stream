@@ -1,6 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { GetObjectCommand, HeadBucketCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 
 import { Replica, SnapshotLevel, marshalHeader, type Header } from '@platformatic/sqlite-js-stream';
 
@@ -57,9 +56,9 @@ async function perLevel(client: S3ReplicaClient): Promise<string[]> {
 function count(s3: MemoryS3, prefix: string): { fences: number; lists: number; heads: number } {
   const counts = { fences: 0, lists: 0, heads: 0 };
   s3.onSend = (command) => {
-    if (command instanceof GetObjectCommand && command.input.Key === `${prefix}/${GenerationObjectName}`) counts.fences++;
-    if (command instanceof ListObjectsV2Command) counts.lists++;
-    if (command instanceof HeadBucketCommand) counts.heads++;
+    if (command.operation === 'getObject' && command.input.Key === `${prefix}/${GenerationObjectName}`) counts.fences++;
+    if (command.operation === 'listObjectsV2') counts.lists++;
+    if (command.operation === 'headBucket') counts.heads++;
   };
   return counts;
 }
@@ -130,7 +129,7 @@ test('maxTXID does not keep the fences for the next call', async () => {
 function supersedeDuringScan(s3: MemoryS3): void {
   let done = false;
   s3.onSend = async (command) => {
-    if (done || !(command instanceof ListObjectsV2Command) || command.input.Prefix !== 'db/ltx/') return;
+    if (done || command.operation !== 'listObjectsV2' || command.input.Prefix !== 'db/ltx/') return;
     done = true;
     const owner = new S3ReplicaClient({ bucket: 'b', prefix: 'db', client: s3, generation: 2n, generationInKey: false });
     await owner.registerGeneration(2n);
@@ -180,8 +179,8 @@ test('maxTXID fails, to be retried, when the generation object keeps changing', 
   const counts = { fences: 0, lists: 0 };
   let generation = 1;
   s3.onSend = (command) => {
-    if (command instanceof GetObjectCommand && command.input.Key === `db/${GenerationObjectName}`) counts.fences++;
-    if (!(command instanceof ListObjectsV2Command)) return;
+    if (command.operation === 'getObject' && command.input.Key === `db/${GenerationObjectName}`) counts.fences++;
+    if (command.operation !== 'listObjectsV2') return;
     counts.lists++;
     // Another generation registers during every scan, with a fence above all the files.
     generation++;
@@ -261,7 +260,7 @@ test('init checks the bucket again after a check that failed', async () => {
   let heads = 0;
   let fail = true;
   s3.onSend = (command) => {
-    if (!(command instanceof HeadBucketCommand)) return;
+    if (command.operation !== 'headBucket') return;
     heads++;
     if (fail) throw new Error('unreachable');
   };

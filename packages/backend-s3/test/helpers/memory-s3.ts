@@ -1,7 +1,7 @@
 /**
- * In-memory S3 fake for tests. Implements the minimal `S3ClientLike` contract:
- * a `send(command)` method that handles the AWS SDK v3 commands used by
- * {@link S3ReplicaClient}. Objects live in a Map keyed by `bucket/key`.
+ * In-memory S3 fake for tests. Implements the `S3ClientLike` contract: the
+ * operations of S3 used by {@link S3ReplicaClient} and {@link S3Leaser}, each
+ * a method. Objects live in a Map keyed by `bucket/key`.
  *
  * Conditional requests follow S3:
  *  - PutObject and CompleteMultipartUpload honor `If-None-Match: *` (fails if
@@ -14,24 +14,42 @@
  * ListObjectsV2 and HeadObject report each object's ETag. A listing returns
  * the keys in order, `maxKeys` of them at most in a page.
  *
- * `onSend` runs before every command; tests use it to pause or fail requests.
+ * Every method goes through `send`, with the name of the operation and its
+ * input. `onSend` runs before every request; tests use it to pause or fail
+ * requests.
  */
 
 import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
-import {
-  AbortMultipartUploadCommand,
-  CompleteMultipartUploadCommand,
-  CreateMultipartUploadCommand,
-  DeleteObjectCommand,
-  DeleteObjectsCommand,
-  GetObjectCommand,
-  HeadBucketCommand,
-  HeadObjectCommand,
-  ListObjectsV2Command,
-  PutObjectCommand,
-  UploadPartCommand,
-} from '@aws-sdk/client-s3';
+
+import type { S3ClientLike } from '../../src/index.ts';
+
+/** A request to the store: its operation, named as the method of the client, and its input. */
+export interface S3Request {
+  operation: keyof S3ClientLike;
+  input: any;
+}
+
+/** A client which tells `onRequest` of each request, then sends it with `client`. */
+export function observed(client: S3ClientLike, onRequest: (request: S3Request) => void): S3ClientLike {
+  const send = (operation: keyof S3ClientLike) => (input: any) => {
+    onRequest({ operation, input });
+    return client[operation](input);
+  };
+  return {
+    headBucket: send('headBucket'),
+    headObject: send('headObject'),
+    getObject: send('getObject'),
+    putObject: send('putObject'),
+    deleteObject: send('deleteObject'),
+    deleteObjects: send('deleteObjects'),
+    listObjectsV2: send('listObjectsV2'),
+    createMultipartUpload: send('createMultipartUpload'),
+    uploadPart: send('uploadPart'),
+    completeMultipartUpload: send('completeMultipartUpload'),
+    abortMultipartUpload: send('abortMultipartUpload'),
+  };
+}
 
 interface StoredObject {
   body: Buffer;
@@ -56,51 +74,56 @@ function toBuffer(raw: unknown): Buffer {
   return Buffer.alloc(0);
 }
 
-export class MemoryS3 {
+export class MemoryS3 implements S3ClientLike {
   readonly objects = new Map<string, StoredObject>();
   readonly multiparts = new Map<string, MultipartUpload>();
   private uploadSeq = 0;
   /** The most objects a listing returns in one page (1000 on S3). Tests lower it to list in several pages. */
   maxKeys = 1000;
-  /** Called before each command is handled (e.g. to delay or fail it). */
-  onSend: ((command: any) => void | Promise<void>) | null = null;
+  /** Called before each request is handled (e.g. to delay or fail it). */
+  onSend: ((request: S3Request) => void | Promise<void>) | null = null;
 
-  async send(command: any): Promise<any> {
-    if (this.onSend !== null) await this.onSend(command);
-    if (command instanceof ListObjectsV2Command) {
-      return this.list(command);
+  headBucket = (input: any): Promise<any> => this.send({ operation: 'headBucket', input });
+  headObject = (input: any): Promise<any> => this.send({ operation: 'headObject', input });
+  getObject = (input: any): Promise<any> => this.send({ operation: 'getObject', input });
+  putObject = (input: any): Promise<any> => this.send({ operation: 'putObject', input });
+  deleteObject = (input: any): Promise<any> => this.send({ operation: 'deleteObject', input });
+  deleteObjects = (input: any): Promise<any> => this.send({ operation: 'deleteObjects', input });
+  listObjectsV2 = (input: any): Promise<any> => this.send({ operation: 'listObjectsV2', input });
+  createMultipartUpload = (input: any): Promise<any> => this.send({ operation: 'createMultipartUpload', input });
+  uploadPart = (input: any): Promise<any> => this.send({ operation: 'uploadPart', input });
+  completeMultipartUpload = (input: any): Promise<any> => this.send({ operation: 'completeMultipartUpload', input });
+  abortMultipartUpload = (input: any): Promise<any> => this.send({ operation: 'abortMultipartUpload', input });
+
+  /** Handles a request. Tests replace it to change what a request is answered with. */
+  async send(request: S3Request): Promise<any> {
+    if (this.onSend !== null) await this.onSend(request);
+    switch (request.operation) {
+      case 'listObjectsV2':
+        return this.list(request);
+      case 'getObject':
+        return this.get(request);
+      case 'putObject':
+        return this.put(request);
+      case 'deleteObject':
+        return this.deleteOne(request);
+      case 'deleteObjects':
+        return this.delete(request);
+      case 'headObject':
+        return this.head(request);
+      case 'headBucket':
+        return {};
+      case 'createMultipartUpload':
+        return this.createMultipart(request);
+      case 'uploadPart':
+        return this.storePart(request);
+      case 'completeMultipartUpload':
+        return this.completeMultipart(request);
+      case 'abortMultipartUpload':
+        return this.abortMultipart(request);
+      default:
+        throw new Error(`MemoryS3: unsupported operation ${String(request.operation)}`);
     }
-    if (command instanceof GetObjectCommand) {
-      return this.get(command);
-    }
-    if (command instanceof PutObjectCommand) {
-      return this.put(command);
-    }
-    if (command instanceof DeleteObjectCommand) {
-      return this.deleteOne(command);
-    }
-    if (command instanceof DeleteObjectsCommand) {
-      return this.delete(command);
-    }
-    if (command instanceof HeadObjectCommand) {
-      return this.head(command);
-    }
-    if (command instanceof HeadBucketCommand) {
-      return {};
-    }
-    if (command instanceof CreateMultipartUploadCommand) {
-      return this.createMultipart(command);
-    }
-    if (command instanceof UploadPartCommand) {
-      return this.uploadPart(command);
-    }
-    if (command instanceof CompleteMultipartUploadCommand) {
-      return this.completeMultipart(command);
-    }
-    if (command instanceof AbortMultipartUploadCommand) {
-      return this.abortMultipart(command);
-    }
-    throw new Error(`MemoryS3: unsupported command ${command?.constructor?.name}`);
   }
 
   private createMultipart(cmd: any) {
@@ -114,7 +137,7 @@ export class MemoryS3 {
     return { UploadId: uploadId };
   }
 
-  private uploadPart(cmd: any) {
+  private storePart(cmd: any) {
     const mp = this.multiparts.get(cmd.input.UploadId);
     if (!mp) throw noSuchUpload(cmd.input.UploadId);
     const body = toBuffer(cmd.input.Body);

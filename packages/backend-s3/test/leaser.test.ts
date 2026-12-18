@@ -1,6 +1,5 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { PutObjectCommand } from '@aws-sdk/client-s3';
 
 import { S3Leaser } from '../src/leaser.ts';
 import { ErrLeaseNotHeld, LeaseExistsError } from '@platformatic/sqlite-js-stream';
@@ -51,13 +50,11 @@ describe('S3Leaser', () => {
     const leaseA = await a.acquireLease();
 
     // Force-expire the lease object, then let `b` take it over.
-    await s3.send(
-      new PutObjectCommand({
-        Bucket: 'b',
-        Key: 'p/lock.json',
-        Body: JSON.stringify({ generation: 1, expires_at: new Date(Date.now() - 1000).toISOString() }),
-      }),
-    );
+    await s3.putObject({
+      Bucket: 'b',
+      Key: 'p/lock.json',
+      Body: JSON.stringify({ generation: 1, expires_at: new Date(Date.now() - 1000).toISOString() }),
+    });
     const leaseB = await b.acquireLease();
 
     await assert.rejects(a.renewLease(leaseA), ErrLeaseNotHeld);

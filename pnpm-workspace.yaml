@@ -3,3 +3,4 @@ packages:
 
 minimumReleaseAgeExclude:
   - '@aws-sdk/*'
+  - '@platformatic/fast-s3@0.2.0'

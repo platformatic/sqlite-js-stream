@@ -27,7 +27,6 @@ export {
   type S3WriteLtxFilesOptions,
 } from './replica-client.ts';
 
-export type { DirectRequestsOptions } from './direct.ts';
 export { S3Leaser } from './leaser.ts';
 
 import { registerReplicaClientFactory } from '@platformatic/sqlite-js-stream';
