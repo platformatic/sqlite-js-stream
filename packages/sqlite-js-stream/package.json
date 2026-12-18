@@ -1,6 +1,6 @@
 {
   "name": "@platformatic/sqlite-js-stream",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Node.js port of Litestream: SQLite streaming replication & disaster recovery via LTX files",
   "type": "module",
   "packageManager": "pnpm@12.29.0",
